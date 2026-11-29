@@ -333,3 +333,155 @@ func TestLoadNormalizesLegacyGeminiArgonState(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadDoesNotBlockWhileStateLockHeld(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	if _, err := s.Update(ctx, func(st *domain.StoreState) error {
+		st.ActiveKey = "alice@example.com"
+		st.Accounts["alice@example.com"] = domain.Account{
+			Key:     "alice@example.com",
+			Email:   "alice@example.com",
+			Health:  domain.AccountHealth{Status: domain.HealthReady},
+			AddedAt: time.Now().UTC(),
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("initial Update() error = %v", err)
+	}
+
+	held := make(chan struct{})
+	release := make(chan struct{})
+	holderErr := make(chan error, 1)
+	go func() {
+		holderErr <- platform.WithFileLock(ctx, s.Paths().StateLockFile(), false, func() error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+
+	<-held
+	loadCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+
+	got, loadErr := s.Load(loadCtx)
+	close(release)
+	if hErr := <-holderErr; hErr != nil {
+		t.Fatalf("lock holder error = %v", hErr)
+	}
+	if loadErr != nil {
+		t.Fatalf("Load() blocked while state.lock held: %v", loadErr)
+	}
+	if _, ok := got.Accounts["alice@example.com"]; !ok {
+		t.Fatalf("Load() missing alice@example.com: %+v", got.Accounts)
+	}
+}
+
+func TestUpdateWithNoSyncPersistsAtomically(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	updated, err := s.Update(WithNoSync(ctx), func(st *domain.StoreState) error {
+		st.ActiveKey = "bob@example.com"
+		st.Accounts["bob@example.com"] = domain.Account{
+			Key:     "bob@example.com",
+			Email:   "bob@example.com",
+			Health:  domain.AccountHealth{Status: domain.HealthReady},
+			AddedAt: time.Now().UTC(),
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Update(WithNoSync) error = %v", err)
+	}
+	if updated.Generation != 1 {
+		t.Fatalf("Generation = %d, want 1", updated.Generation)
+	}
+
+	got, err := s.Load(ctx)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if got.ActiveKey != "bob@example.com" || got.Generation != 1 {
+		t.Fatalf("loaded state mismatch: %+v", got)
+	}
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(s.Paths().StateFile())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Fatalf("state.json mode = %o, want 0600", mode)
+		}
+	}
+}
+
+func TestConcurrentLoadAndUpdate(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	const writers = 10
+	const writesPerWorker = 3
+	const readers = 10
+	const readsPerWorker = 10
+
+	var wg sync.WaitGroup
+	for w := range writers {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for i := range writesPerWorker {
+				key := domain.AccountKey(fmt.Sprintf("w%d-%d@example.com", workerID, i))
+				updCtx := ctx
+				if (workerID+i)%2 == 1 {
+					updCtx = WithNoSync(ctx)
+				}
+				if _, err := s.Update(updCtx, func(st *domain.StoreState) error {
+					st.Accounts[key] = domain.Account{
+						Key:     key,
+						Email:   string(key),
+						Health:  domain.AccountHealth{Status: domain.HealthReady},
+						AddedAt: time.Now().UTC(),
+					}
+					return nil
+				}); err != nil {
+					t.Errorf("Update(%s) error = %v", key, err)
+				}
+			}
+		}(w)
+	}
+
+	for range readers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range readsPerWorker {
+				loaded, err := s.Load(ctx)
+				if err != nil {
+					t.Errorf("concurrent Load() error = %v", err)
+					return
+				}
+				if loaded.SchemaVersion != domain.CurrentSchemaVersion {
+					t.Errorf("unexpected schema version %d", loaded.SchemaVersion)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	finalState, err := s.Load(ctx)
+	if err != nil {
+		t.Fatalf("final Load() error = %v", err)
+	}
+	wantCount := writers * writesPerWorker
+	if len(finalState.Accounts) != wantCount {
+		t.Fatalf("accounts count = %d, want %d", len(finalState.Accounts), wantCount)
+	}
+	if finalState.Generation != uint64(wantCount) {
+		t.Fatalf("Generation = %d, want %d", finalState.Generation, wantCount)
+	}
+}

@@ -12,6 +12,24 @@ import (
 // WriteFileAtomic writes data to path via a same-directory temp file, fsync, and atomic replace.
 // When secret is true, the file is restricted to owner-only permissions (0600 on Unix, owner DACL on Windows).
 func WriteFileAtomic(path string, data []byte, secret bool) error {
+	return writeFileAtomic(path, data, secret, true)
+}
+
+// WriteFileAtomicNoSync writes data to path via a same-directory temp file and atomic replace without fsync/dirsync.
+// Use this for high-frequency, non-critical updates where latency bounds matter more than immediate power-loss durability.
+func WriteFileAtomicNoSync(path string, data []byte, secret bool) error {
+	return writeFileAtomic(path, data, secret, false)
+}
+
+// ReadFileAtomic reads path cleanly across POSIX and Windows atomic file replacements.
+func ReadFileAtomic(path string) ([]byte, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("read file atomic: empty path")
+	}
+	return readFileAtomic(path)
+}
+
+func writeFileAtomic(path string, data []byte, secret, syncDisk bool) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("write file atomic: empty path")
 	}
@@ -41,9 +59,11 @@ func WriteFileAtomic(path string, data []byte, secret bool) error {
 		_ = f.Close()
 		return fmt.Errorf("write temp file %q: %w", tmpPath, err)
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("sync temp file %q: %w", tmpPath, err)
+	if syncDisk {
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("sync temp file %q: %w", tmpPath, err)
+		}
 	}
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close temp file %q: %w", tmpPath, err)
@@ -52,7 +72,7 @@ func WriteFileAtomic(path string, data []byte, secret bool) error {
 	if err := applyFilePermissions(tmpPath, secret); err != nil {
 		return fmt.Errorf("apply permissions on %q: %w", tmpPath, err)
 	}
-	if err := replaceFile(tmpPath, path); err != nil {
+	if err := replaceFile(tmpPath, path, syncDisk); err != nil {
 		return fmt.Errorf("replace %q: %w", path, err)
 	}
 	committed = true

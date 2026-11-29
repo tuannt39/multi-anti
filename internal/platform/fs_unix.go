@@ -16,6 +16,9 @@ const lockPollInterval = 10 * time.Millisecond
 
 // EnsurePrivateDir creates path if absent and restricts it to owner-only access (0700).
 func EnsurePrivateDir(path string) error {
+	if info, err := os.Stat(path); err == nil && info.IsDir() && info.Mode().Perm() == 0o700 {
+		return nil
+	}
 	if err := os.MkdirAll(path, 0o700); err != nil {
 		return err
 	}
@@ -65,15 +68,21 @@ func releaseFileLock(f *os.File) error {
 	return syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 }
 
-func replaceFile(tmpPath, dstPath string) error {
+func replaceFile(tmpPath, dstPath string, syncDir bool) error {
 	if err := os.Rename(tmpPath, dstPath); err != nil {
 		return err
 	}
-	if dirF, err := os.Open(filepath.Dir(dstPath)); err == nil {
-		_ = dirF.Sync()
-		_ = dirF.Close()
+	if syncDir {
+		if dirF, err := os.Open(filepath.Dir(dstPath)); err == nil {
+			_ = dirF.Sync()
+			_ = dirF.Close()
+		}
 	}
 	return nil
+}
+
+func readFileAtomic(path string) ([]byte, error) {
+	return os.ReadFile(path)
 }
 
 // ProjectDir makes linkPath mirror targetDir using a POSIX symlink.

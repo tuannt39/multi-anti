@@ -68,7 +68,7 @@ func (s *FileStore) EnsureNativeBackup(ctx context.Context) (domain.NativeBackup
 		if err := validateState(&state); err != nil {
 			return err
 		}
-		return s.writeStateLocked(state)
+		return s.writeStateLocked(state, true)
 	})
 	if err != nil {
 		return domain.NativeBackupRecord{}, err
@@ -97,7 +97,7 @@ func (s *FileStore) RestoreNativeBackup(ctx context.Context) (domain.NativeBacku
 			}
 			state.NativeBackup = nil
 			state.Generation++
-			if err := s.writeStateLocked(state); err != nil {
+			if err := s.writeStateLocked(state, true); err != nil {
 				return err
 			}
 			record = rec
@@ -119,7 +119,7 @@ func (s *FileStore) RestoreNativeBackup(ctx context.Context) (domain.NativeBacku
 		}
 		state.NativeBackup = nil
 		state.Generation++
-		if err := s.writeStateLocked(state); err != nil {
+		if err := s.writeStateLocked(state, true); err != nil {
 			return err
 		}
 		record = rec

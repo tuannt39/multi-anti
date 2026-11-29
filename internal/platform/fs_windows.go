@@ -186,7 +186,7 @@ func releaseFileLock(f *os.File) error {
 	return nil
 }
 
-func replaceFile(tmpPath, dstPath string) error {
+func replaceFile(tmpPath, dstPath string, syncDir bool) error {
 	srcPtr, err := syscall.UTF16PtrFromString(tmpPath)
 	if err != nil {
 		return err
@@ -196,13 +196,18 @@ func replaceFile(tmpPath, dstPath string) error {
 		return err
 	}
 
+	flags := uintptr(movefileReplaceExisting)
+	if syncDir {
+		flags |= movefileWriteThrough
+	}
+
 	backoff := 10 * time.Millisecond
 	var lastErr error
 	for attempt := 0; attempt < 5; attempt++ {
 		r1, _, callErr := procMoveFileExW.Call(
 			uintptr(unsafe.Pointer(srcPtr)),
 			uintptr(unsafe.Pointer(dstPtr)),
-			movefileReplaceExisting|movefileWriteThrough,
+			flags,
 		)
 		runtime.KeepAlive(srcPtr)
 		runtime.KeepAlive(dstPtr)
@@ -218,6 +223,24 @@ func replaceFile(tmpPath, dstPath string) error {
 		backoff *= 2
 	}
 	return lastErr
+}
+
+func readFileAtomic(path string) ([]byte, error) {
+	backoff := 10 * time.Millisecond
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		data, err := os.ReadFile(path)
+		if err == nil {
+			return data, nil
+		}
+		lastErr = err
+		if !errors.Is(err, errSharingViolation) && !errors.Is(err, errAccessDenied) {
+			return nil, err
+		}
+		time.Sleep(backoff)
+		backoff *= 2
+	}
+	return nil, lastErr
 }
 
 // ProjectDir makes linkPath mirror targetDir using an unprivileged NTFS directory junction (mklink /J).

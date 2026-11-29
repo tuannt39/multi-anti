@@ -1586,3 +1586,60 @@ func TestHandleStopResolvesSubagentRootConversationAndWritesRunSignal(t *testing
 		t.Fatalf("recreatedSig = %+v, want ConversationID=%q ToKey=%q", recreatedSig, rootID, nextAcc.Key)
 	}
 }
+
+func TestHandleStatusLineUnderContendedStateLock(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+
+	paths, st := setupIsolatedHookEnv(t)
+	a := makeHookAccount("alice@example.com", 0.80, "tok-a", "ref-a", now.Add(time.Hour))
+	b := makeHookAccount("bob@example.com", 0.90, "tok-b", "ref-b", now.Add(time.Hour))
+
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = a.Key
+		s.Accounts[a.Key] = a
+		s.Accounts[b.Key] = b
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fresherA := makeHookAccount("alice@example.com", 0.80, "fresh-tok-a", "ref-a", now.Add(2*time.Hour))
+	writeNativeToken(t, paths, fresherA)
+
+	held := make(chan struct{})
+	release := make(chan struct{})
+	holderErr := make(chan error, 1)
+	go func() {
+		holderErr <- platform.WithFileLock(ctx, paths.StateLockFile(), false, func() error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+
+	<-held
+	h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+	payload := `{"email":"alice@example.com","plan_tier":"g1-pro-tier","quota":{"gemini-5h":{"remaining_fraction":0.42,"reset_in_seconds":3600}}}`
+
+	start := time.Now()
+	out, err := h.HandleStatusLine(ctx, []byte(payload))
+	elapsed := time.Since(start)
+
+	close(release)
+	if hErr := <-holderErr; hErr != nil {
+		t.Fatalf("lock holder error = %v", hErr)
+	}
+	if err != nil {
+		t.Fatalf("HandleStatusLine() error = %v", err)
+	}
+	if elapsed >= 1*time.Second {
+		t.Fatalf("HandleStatusLine() took %v under contended lock, want < 1s", elapsed)
+	}
+	if !strings.Contains(out, "alice@example.com") || !strings.Contains(out, "bob@example.com") {
+		t.Fatalf("expected full multi-account status table, got:\n%s", out)
+	}
+	if !strings.Contains(out, "42%(1h)/-") {
+		t.Fatalf("expected live incoming quota 42%%(1h)/- in statusline output, got:\n%s", out)
+	}
+}

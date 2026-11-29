@@ -307,3 +307,96 @@ func TestProjectDirAndFile(t *testing.T) {
 		t.Fatalf("read via repointed file = (%q, %v), want {\"a\":2}", gotFile, err)
 	}
 }
+
+func TestWriteFileAtomicNoSync(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	secretPath := filepath.Join(dir, "nested", "state.json")
+
+	if err := WriteFileAtomicNoSync(secretPath, []byte(`{"gen":1}`), true); err != nil {
+		t.Fatalf("WriteFileAtomicNoSync(v1) error = %v", err)
+	}
+	if err := WriteFileAtomicNoSync(secretPath, []byte(`{"gen":2}`), true); err != nil {
+		t.Fatalf("WriteFileAtomicNoSync(v2) error = %v", err)
+	}
+
+	got, err := ReadFileAtomic(secretPath)
+	if err != nil {
+		t.Fatalf("ReadFileAtomic() error = %v", err)
+	}
+	if string(got) != `{"gen":2}` {
+		t.Fatalf("content = %q, want v2", got)
+	}
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(secretPath)
+		if err != nil {
+			t.Fatalf("Stat() error = %v", err)
+		}
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Fatalf("secret file perm = %o, want 0600", mode)
+		}
+	}
+
+	entries, err := os.ReadDir(filepath.Dir(secretPath))
+	if err != nil {
+		t.Fatalf("ReadDir() error = %v", err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp-") {
+			t.Fatalf("temp file leaked after WriteFileAtomicNoSync: %q", e.Name())
+		}
+	}
+
+	pubPath := filepath.Join(dir, "public.txt")
+	if err := WriteFileAtomicNoSync(pubPath, []byte("ok"), false); err != nil {
+		t.Fatalf("WriteFileAtomicNoSync(public) error = %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(pubPath)
+		if err != nil {
+			t.Fatalf("Stat(public) error = %v", err)
+		}
+		if mode := info.Mode().Perm(); mode != 0o644 {
+			t.Fatalf("public file perm = %o, want 0644", mode)
+		}
+	}
+}
+
+func TestEnsurePrivateDirTightensLoosePermsAndIsIdempotent(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits check only applies on non-Windows")
+	}
+
+	dir := filepath.Join(t.TempDir(), "private")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := EnsurePrivateDir(dir); err != nil {
+		t.Fatalf("EnsurePrivateDir(first) error = %v", err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o700 {
+		t.Fatalf("perm after EnsurePrivateDir = %o, want 0700", mode)
+	}
+
+	if err := EnsurePrivateDir(dir); err != nil {
+		t.Fatalf("EnsurePrivateDir(idempotent) error = %v", err)
+	}
+	info2, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info2.Mode().Perm(); mode != 0o700 {
+		t.Fatalf("perm after second EnsurePrivateDir = %o, want 0700", mode)
+	}
+}

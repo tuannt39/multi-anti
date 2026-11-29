@@ -43,22 +43,34 @@ func (s *FileStore) Paths() platform.Paths {
 	return s.paths
 }
 
-// Load reads and validates the persisted StoreState under a shared file lock.
+type noSyncContextKey struct{}
+
+// WithNoSync returns a context that instructs FileStore.Update to commit state.json
+// via atomic rename without fsync/dirsync so latency-bounded hooks avoid disk flush stalls.
+func WithNoSync(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, noSyncContextKey{}, true)
+}
+
+func isNoSyncContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(noSyncContextKey{}).(bool)
+	return v
+}
+
+// Load reads and validates the persisted StoreState directly from state.json.
+// Writes replace state.json via atomic rename, so reads observe a complete snapshot
+// without blocking on writers performing disk flushes.
 // If state.json does not exist yet, it returns an initialized default StoreState.
 func (s *FileStore) Load(ctx context.Context) (domain.StoreState, error) {
-	var state domain.StoreState
-	err := platform.WithFileLock(ctx, s.paths.StateLockFile(), true, func() error {
-		loaded, readErr := s.readStateLocked()
-		if readErr != nil {
-			return readErr
-		}
-		state = loaded
-		return nil
-	})
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return domain.StoreState{}, err
 	}
-	return state, nil
+	return s.readStateLocked()
 }
 
 // Update runs fn against the latest StoreState under an exclusive file lock,
@@ -85,7 +97,7 @@ func (s *FileStore) Update(ctx context.Context, fn func(*domain.StoreState) erro
 		if err := validateState(&state); err != nil {
 			return err
 		}
-		if err := s.writeStateLocked(state); err != nil {
+		if err := s.writeStateLocked(state, !isNoSyncContext(ctx)); err != nil {
 			return err
 		}
 		updated = state
@@ -98,7 +110,7 @@ func (s *FileStore) Update(ctx context.Context, fn func(*domain.StoreState) erro
 }
 
 func (s *FileStore) readStateLocked() (domain.StoreState, error) {
-	raw, err := os.ReadFile(s.paths.StateFile())
+	raw, err := platform.ReadFileAtomic(s.paths.StateFile())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return domain.StoreState{
@@ -126,7 +138,7 @@ func (s *FileStore) readStateLocked() (domain.StoreState, error) {
 	return state, nil
 }
 
-func (s *FileStore) writeStateLocked(state domain.StoreState) error {
+func (s *FileStore) writeStateLocked(state domain.StoreState, syncDisk bool) error {
 	if err := platform.EnsurePrivateDir(s.paths.DataDir()); err != nil {
 		return fmt.Errorf("ensure data dir %q: %w", s.paths.DataDir(), err)
 	}
@@ -135,7 +147,10 @@ func (s *FileStore) writeStateLocked(state domain.StoreState) error {
 		return fmt.Errorf("marshal state: %w", err)
 	}
 	data = append(data, '\n')
-	return platform.WriteFileAtomic(s.paths.StateFile(), data, true)
+	if syncDisk {
+		return platform.WriteFileAtomic(s.paths.StateFile(), data, true)
+	}
+	return platform.WriteFileAtomicNoSync(s.paths.StateFile(), data, true)
 }
 
 func normalizeState(state *domain.StoreState) {

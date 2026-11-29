@@ -132,6 +132,10 @@ func (h *Handler) currentTime() time.Time {
 	return h.now().UTC()
 }
 
+func statusLineStoreContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(store.WithNoSync(ctx), statusLineStoreBudget)
+}
+
 // HandleSessionStart returns user-facing status markdown for the active account without bloating model context.
 func (h *Handler) HandleSessionStart(ctx context.Context, stdin []byte) ([]byte, error) {
 	var input HookInput
@@ -141,7 +145,7 @@ func (h *Handler) HandleSessionStart(ctx context.Context, stdin []byte) ([]byte,
 		return marshalJSONLine(SessionStartOutput{})
 	}
 	now := h.currentTime()
-	syncCtx, syncCancel := context.WithTimeout(ctx, statusLineStoreBudget)
+	syncCtx, syncCancel := statusLineStoreContext(ctx)
 	if isFileAuthSyncActive() {
 		_, _, _ = quota.UpsertTokenFromFile(syncCtx, h.store, h.store.Paths().NativeAgyTokenPath(), quota.TokenSyncOptions{
 			SetActive:  true,
@@ -164,7 +168,7 @@ func (h *Handler) HandleSessionStart(ctx context.Context, stdin []byte) ([]byte,
 		needLastUsed := acc.LastUsedAt == nil || !acc.LastUsedAt.Equal(now)
 		nativeMatch := os.Getenv("MULTI_ANTI_ISOLATED") != "1" && readNativeTokenKey(paths) == activeKey && state.ActiveKey != activeKey
 		if needLastUsed || nativeMatch {
-			updCtx, updCancel := context.WithTimeout(ctx, statusLineStoreBudget)
+			updCtx, updCancel := statusLineStoreContext(ctx)
 			if updated, updErr := h.store.Update(updCtx, func(s *domain.StoreState) error {
 				cur, exists := s.Accounts[activeKey]
 				if !exists {
@@ -360,7 +364,7 @@ func (h *Handler) HandleStatusLine(ctx context.Context, stdin []byte) (string, e
 	now := h.currentTime()
 	if isJSONObj && strings.TrimSpace(input.Email) == "" && !hasStatusLineQuotaReading(input.Quota) {
 		if h.store != nil && isFileAuthSyncActive() {
-			clearCtx, cancel := context.WithTimeout(ctx, statusLineStoreBudget)
+			clearCtx, cancel := statusLineStoreContext(ctx)
 			_, _ = quota.ClearActiveKeyIfLoggedOut(clearCtx, h.store, h.store.Paths().NativeAgyTokenPath(), "")
 			cancel()
 		}
@@ -371,7 +375,7 @@ func (h *Handler) HandleStatusLine(ctx context.Context, stdin []byte) (string, e
 		return sanitizeMultiLine(renderStatusWithoutStore(input, now)), nil
 	}
 
-	storeCtx, cancel := context.WithTimeout(ctx, statusLineStoreBudget)
+	storeCtx, cancel := statusLineStoreContext(ctx)
 	defer cancel()
 
 	paths := h.store.Paths()
@@ -383,7 +387,7 @@ func (h *Handler) HandleStatusLine(ctx context.Context, stdin []byte) (string, e
 		})
 	}
 
-	state, err := h.store.Load(storeCtx)
+	state, err := h.store.Load(ctx)
 	if err != nil {
 		return sanitizeMultiLine(renderStatusWithoutStore(input, now)), nil
 	}
@@ -579,7 +583,8 @@ func (h *Handler) mergeStatusLineQuota(
 	if !ok {
 		return state, false
 	}
-	if _, changed := applyStatusLineBuckets(&acc, input, now); !changed {
+	nextSnap, changed := applyStatusLineBuckets(&acc, input, now)
+	if !changed {
 		return state, false
 	}
 
@@ -597,7 +602,9 @@ func (h *Handler) mergeStatusLineQuota(
 		return nil
 	})
 	if err != nil {
-		return state, false
+		acc.Quota = nextSnap
+		state.Accounts[key] = acc
+		return state, true
 	}
 	return updated, true
 }
