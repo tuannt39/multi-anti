@@ -70,7 +70,7 @@ func (s *FileStore) Load(ctx context.Context) (domain.StoreState, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.StoreState{}, err
 	}
-	return s.readStateLocked()
+	return s.readStateLocked(ctx)
 }
 
 // Update runs fn against the latest StoreState under an exclusive file lock,
@@ -82,7 +82,7 @@ func (s *FileStore) Update(ctx context.Context, fn func(*domain.StoreState) erro
 
 	var updated domain.StoreState
 	err := platform.WithFileLock(ctx, s.paths.StateLockFile(), false, func() error {
-		state, readErr := s.readStateLocked()
+		state, readErr := s.readStateLocked(ctx)
 		if readErr != nil {
 			return readErr
 		}
@@ -97,7 +97,7 @@ func (s *FileStore) Update(ctx context.Context, fn func(*domain.StoreState) erro
 		if err := validateState(&state); err != nil {
 			return err
 		}
-		if err := s.writeStateLocked(state, !isNoSyncContext(ctx)); err != nil {
+		if err := s.writeStateLocked(ctx, state, !isNoSyncContext(ctx)); err != nil {
 			return err
 		}
 		updated = state
@@ -109,8 +109,8 @@ func (s *FileStore) Update(ctx context.Context, fn func(*domain.StoreState) erro
 	return updated, nil
 }
 
-func (s *FileStore) readStateLocked() (domain.StoreState, error) {
-	raw, err := platform.ReadFileAtomic(s.paths.StateFile())
+func (s *FileStore) readStateLocked(ctx context.Context) (domain.StoreState, error) {
+	raw, err := platform.ReadFileAtomicContext(ctx, s.paths.StateFile())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return domain.StoreState{
@@ -138,7 +138,7 @@ func (s *FileStore) readStateLocked() (domain.StoreState, error) {
 	return state, nil
 }
 
-func (s *FileStore) writeStateLocked(state domain.StoreState, syncDisk bool) error {
+func (s *FileStore) writeStateLocked(ctx context.Context, state domain.StoreState, syncDisk bool) error {
 	if err := platform.EnsurePrivateDir(s.paths.DataDir()); err != nil {
 		return fmt.Errorf("ensure data dir %q: %w", s.paths.DataDir(), err)
 	}
@@ -150,7 +150,7 @@ func (s *FileStore) writeStateLocked(state domain.StoreState, syncDisk bool) err
 	if syncDisk {
 		return platform.WriteFileAtomic(s.paths.StateFile(), data, true)
 	}
-	return platform.WriteFileAtomicNoSync(s.paths.StateFile(), data, true)
+	return platform.WriteFileAtomicNoSyncContext(ctx, s.paths.StateFile(), data, true)
 }
 
 func normalizeState(state *domain.StoreState) {

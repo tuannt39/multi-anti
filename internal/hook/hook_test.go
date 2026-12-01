@@ -1643,3 +1643,120 @@ func TestHandleStatusLineUnderContendedStateLock(t *testing.T) {
 		t.Fatalf("expected live incoming quota 42%%(1h)/- in statusline output, got:\n%s", out)
 	}
 }
+
+func TestHandleStatusLineIgnoresStaleHigherQuotaInSameResetWindow(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+	resetAt := now.Add(2 * time.Hour)
+
+	paths, st := setupIsolatedHookEnv(t)
+	a := makeHookAccount("alice@example.com", 0.77, "tok-a", "ref-a", now.Add(time.Hour))
+	a.Quota.Buckets[0].ResetAt = &resetAt
+	b := makeHookAccount("bob@example.com", 0.90, "tok-b", "ref-b", now.Add(time.Hour))
+	writeNativeToken(t, paths, a)
+
+	initialState, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = a.Key
+		s.Accounts[a.Key] = a
+		s.Accounts[b.Key] = b
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseGen := initialState.Generation
+
+	h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+	sendPayload := func(rem float64, resetTime string, resetInSec *float64) string {
+		t.Helper()
+		payloadBytes, mErr := json.Marshal(StatusLineInput{
+			Email: "alice@example.com",
+			Quota: map[string]StatusLineQuotaBucket{
+				"gemini-5h": {
+					RemainingFraction: &rem,
+					ResetTime:         resetTime,
+					ResetInSeconds:    resetInSec,
+				},
+			},
+		})
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+		out, hErr := h.HandleStatusLine(ctx, payloadBytes)
+		if hErr != nil {
+			t.Fatalf("HandleStatusLine() error = %v", hErr)
+		}
+		return out
+	}
+
+	out := sendPayload(0.87, resetAt.Format(time.RFC3339), nil)
+	stAfter, err := st.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfter.Generation != baseGen {
+		t.Fatalf("stale higher quota bumped Generation = %d, want %d", stAfter.Generation, baseGen)
+	}
+	if got := stAfter.Accounts[a.Key].Quota.Buckets[0].RemainingFraction; got != 0.77 {
+		t.Fatalf("RemainingFraction = %v, want 0.77", got)
+	}
+	if !strings.Contains(out, "77%(2h)") || strings.Contains(out, "87%") {
+		t.Fatalf("expected rendered output to keep fresher 77%%(2h), got:\n%s", out)
+	}
+
+	_ = sendPayload(0.95, resetAt.Add(-5*time.Hour).Format(time.RFC3339), nil)
+	stAfter, err = st.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfter.Generation != baseGen {
+		t.Fatalf("older reset window bumped Generation = %d, want %d", stAfter.Generation, baseGen)
+	}
+	if got := stAfter.Accounts[a.Key].Quota.Buckets[0]; got.RemainingFraction != 0.77 || got.ResetAt == nil || !got.ResetAt.Equal(resetAt) {
+		t.Fatalf("older reset window mutated bucket: %+v", got)
+	}
+
+	jitterSec := 7201.4
+	_ = sendPayload(0.77, "", &jitterSec)
+	stAfter, err = st.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfter.Generation != baseGen {
+		t.Fatalf("relative reset jitter bumped Generation = %d, want %d", stAfter.Generation, baseGen)
+	}
+	if got := stAfter.Accounts[a.Key].Quota.Buckets[0]; got.ResetAt == nil || !got.ResetAt.Equal(resetAt) {
+		t.Fatalf("relative reset jitter mutated ResetAt: %+v", got)
+	}
+
+	out = sendPayload(0.65, resetAt.Format(time.RFC3339), nil)
+	stAfter, err = st.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfter.Generation != baseGen+1 {
+		t.Fatalf("lower quota Generation = %d, want %d", stAfter.Generation, baseGen+1)
+	}
+	if got := stAfter.Accounts[a.Key].Quota.Buckets[0].RemainingFraction; got != 0.65 {
+		t.Fatalf("RemainingFraction = %v, want 0.65", got)
+	}
+	if !strings.Contains(out, "65%(2h)") {
+		t.Fatalf("expected rendered output to show 65%%(2h), got:\n%s", out)
+	}
+
+	nextReset := resetAt.Add(5 * time.Hour)
+	out = sendPayload(1.0, nextReset.Format(time.RFC3339), nil)
+	stAfter, err = st.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfter.Generation != baseGen+2 {
+		t.Fatalf("window rollover Generation = %d, want %d", stAfter.Generation, baseGen+2)
+	}
+	if got := stAfter.Accounts[a.Key].Quota.Buckets[0]; got.RemainingFraction != 1.0 || got.ResetAt == nil || !got.ResetAt.Equal(nextReset) {
+		t.Fatalf("window rollover bucket = %+v, want rem=1.0 reset=%v", got, nextReset)
+	}
+	if !strings.Contains(out, "100%/-") {
+		t.Fatalf("expected rendered output to show 100%%/-, got:\n%s", out)
+	}
+}

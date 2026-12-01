@@ -53,6 +53,9 @@ var (
 
 // EnsurePrivateDir creates path if absent and restricts its DACL to the current token user.
 func EnsurePrivateDir(path string) error {
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		return nil
+	}
 	if err := os.MkdirAll(path, 0o700); err != nil {
 		return err
 	}
@@ -186,7 +189,7 @@ func releaseFileLock(f *os.File) error {
 	return nil
 }
 
-func replaceFile(tmpPath, dstPath string, syncDir bool) error {
+func replaceFile(ctx context.Context, tmpPath, dstPath string, syncDir bool) error {
 	srcPtr, err := syscall.UTF16PtrFromString(tmpPath)
 	if err != nil {
 		return err
@@ -204,6 +207,9 @@ func replaceFile(tmpPath, dstPath string, syncDir bool) error {
 	backoff := 10 * time.Millisecond
 	var lastErr error
 	for attempt := 0; attempt < 5; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		r1, _, callErr := procMoveFileExW.Call(
 			uintptr(unsafe.Pointer(srcPtr)),
 			uintptr(unsafe.Pointer(dstPtr)),
@@ -219,16 +225,21 @@ func replaceFile(tmpPath, dstPath string, syncDir bool) error {
 		if !errors.Is(callErr, errSharingViolation) && !errors.Is(callErr, errAccessDenied) {
 			return callErr
 		}
-		time.Sleep(backoff)
+		if err := sleepWithContext(ctx, backoff); err != nil {
+			return err
+		}
 		backoff *= 2
 	}
 	return lastErr
 }
 
-func readFileAtomic(path string) ([]byte, error) {
+func readFileAtomic(ctx context.Context, path string) ([]byte, error) {
 	backoff := 10 * time.Millisecond
 	var lastErr error
 	for attempt := 0; attempt < 5; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		data, err := os.ReadFile(path)
 		if err == nil {
 			return data, nil
@@ -237,10 +248,23 @@ func readFileAtomic(path string) ([]byte, error) {
 		if !errors.Is(err, errSharingViolation) && !errors.Is(err, errAccessDenied) {
 			return nil, err
 		}
-		time.Sleep(backoff)
+		if err := sleepWithContext(ctx, backoff); err != nil {
+			return nil, err
+		}
 		backoff *= 2
 	}
 	return nil, lastErr
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // ProjectDir makes linkPath mirror targetDir using an unprivileged NTFS directory junction (mklink /J).

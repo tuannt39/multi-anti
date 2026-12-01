@@ -400,3 +400,38 @@ func TestEnsurePrivateDirTightensLoosePermsAndIsIdempotent(t *testing.T) {
 		t.Fatalf("perm after second EnsurePrivateDir = %o, want 0700", mode)
 	}
 }
+
+func TestAtomicFileContextCancellation(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	activeCtx := context.Background()
+
+	if err := WriteFileAtomicNoSyncContext(activeCtx, path, []byte(`{"ok":true}`), true); err != nil {
+		t.Fatalf("WriteFileAtomicNoSyncContext(active) error = %v", err)
+	}
+	got, err := ReadFileAtomicContext(activeCtx, path)
+	if err != nil {
+		t.Fatalf("ReadFileAtomicContext(active) error = %v", err)
+	}
+	if string(got) != `{"ok":true}` {
+		t.Fatalf("ReadFileAtomicContext(active) = %q, want %q", got, `{"ok":true}`)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := WriteFileAtomicNoSyncContext(canceledCtx, path, []byte(`{"ok":false}`), true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WriteFileAtomicNoSyncContext(canceled) error = %v, want context.Canceled", err)
+	}
+	if _, err := ReadFileAtomicContext(canceledCtx, path); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ReadFileAtomicContext(canceled) error = %v, want context.Canceled", err)
+	}
+	after, err := ReadFileAtomicContext(activeCtx, path)
+	if err != nil {
+		t.Fatalf("ReadFileAtomicContext(post-cancel) error = %v", err)
+	}
+	if string(after) != `{"ok":true}` {
+		t.Fatalf("content changed after canceled write: %q", after)
+	}
+}

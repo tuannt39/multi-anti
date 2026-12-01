@@ -68,7 +68,10 @@ func releaseFileLock(f *os.File) error {
 	return syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 }
 
-func replaceFile(tmpPath, dstPath string, syncDir bool) error {
+func replaceFile(ctx context.Context, tmpPath, dstPath string, syncDir bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := os.Rename(tmpPath, dstPath); err != nil {
 		return err
 	}
@@ -81,7 +84,10 @@ func replaceFile(tmpPath, dstPath string, syncDir bool) error {
 	return nil
 }
 
-func readFileAtomic(path string) ([]byte, error) {
+func readFileAtomic(ctx context.Context, path string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return os.ReadFile(path)
 }
 

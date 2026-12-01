@@ -12,24 +12,46 @@ import (
 // WriteFileAtomic writes data to path via a same-directory temp file, fsync, and atomic replace.
 // When secret is true, the file is restricted to owner-only permissions (0600 on Unix, owner DACL on Windows).
 func WriteFileAtomic(path string, data []byte, secret bool) error {
-	return writeFileAtomic(path, data, secret, true)
+	return writeFileAtomic(context.Background(), path, data, secret, true)
 }
 
 // WriteFileAtomicNoSync writes data to path via a same-directory temp file and atomic replace without fsync/dirsync.
 // Use this for high-frequency, non-critical updates where latency bounds matter more than immediate power-loss durability.
 func WriteFileAtomicNoSync(path string, data []byte, secret bool) error {
-	return writeFileAtomic(path, data, secret, false)
+	return writeFileAtomic(context.Background(), path, data, secret, false)
+}
+
+// WriteFileAtomicNoSyncContext writes data to path via a same-directory temp file and atomic replace without fsync/dirsync, honoring ctx.
+func WriteFileAtomicNoSyncContext(ctx context.Context, path string, data []byte, secret bool) error {
+	return writeFileAtomic(ctx, path, data, secret, false)
 }
 
 // ReadFileAtomic reads path cleanly across POSIX and Windows atomic file replacements.
 func ReadFileAtomic(path string) ([]byte, error) {
+	return ReadFileAtomicContext(context.Background(), path)
+}
+
+// ReadFileAtomicContext reads path cleanly across POSIX and Windows atomic file replacements, honoring ctx.
+func ReadFileAtomicContext(ctx context.Context, path string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("read file atomic: empty path")
 	}
-	return readFileAtomic(path)
+	return readFileAtomic(ctx, path)
 }
 
-func writeFileAtomic(path string, data []byte, secret, syncDisk bool) error {
+func writeFileAtomic(ctx context.Context, path string, data []byte, secret, syncDisk bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(path) == "" {
 		return errors.New("write file atomic: empty path")
 	}
@@ -72,7 +94,7 @@ func writeFileAtomic(path string, data []byte, secret, syncDisk bool) error {
 	if err := applyFilePermissions(tmpPath, secret); err != nil {
 		return fmt.Errorf("apply permissions on %q: %w", tmpPath, err)
 	}
-	if err := replaceFile(tmpPath, path, syncDisk); err != nil {
+	if err := replaceFile(ctx, tmpPath, path, syncDisk); err != nil {
 		return fmt.Errorf("replace %q: %w", path, err)
 	}
 	committed = true

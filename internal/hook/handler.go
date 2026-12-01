@@ -997,8 +997,8 @@ func applyStatusLineBuckets(acc *domain.Account, input StatusLineInput, now time
 			continue
 		}
 		rem := clampFraction(*reading.RemainingFraction)
-		resetAt := parseStatusLineReset(reading, now)
-		if mergeSingleStatusBucket(&snap, created, bucketKey, rem, resetAt) {
+		resetAt, resetRelative := parseStatusLineResetWithOrigin(reading, now)
+		if mergeSingleStatusBucket(&snap, created, bucketKey, rem, resetAt, resetRelative, now) {
 			changed = true
 		}
 	}
@@ -1010,13 +1010,13 @@ func applyStatusLineBuckets(acc *domain.Account, input StatusLineInput, now time
 	return &snap, true
 }
 
-func mergeSingleStatusBucket(snap *domain.QuotaSnapshot, created bool, bucketKey string, rem float64, resetAt *time.Time) bool {
+func mergeSingleStatusBucket(snap *domain.QuotaSnapshot, created bool, bucketKey string, rem float64, resetAt *time.Time, resetRelative bool, now time.Time) bool {
 	matched := false
 	changed := false
 	for i := range snap.Buckets {
 		if strings.EqualFold(snap.Buckets[i].GroupID, bucketKey) ||
 			strings.EqualFold(snap.Buckets[i].DisplayName, bucketKey) {
-			if updateBucketReading(&snap.Buckets[i], rem, resetAt) {
+			if updateBucketReading(&snap.Buckets[i], rem, resetAt, resetRelative, now) {
 				changed = true
 			}
 			matched = true
@@ -1029,7 +1029,7 @@ func mergeSingleStatusBucket(snap *domain.QuotaSnapshot, created bool, bucketKey
 	inferredPool := inferStatusLinePool(bucketKey)
 	inferredWindow := inferStatusLineWindow(bucketKey)
 	if inferredPool != domain.PoolOther {
-		if poolMatched, poolChanged := updatePoolMatchingBuckets(snap.Buckets, inferredPool, inferredWindow, rem, resetAt); poolMatched {
+		if poolMatched, poolChanged := updatePoolMatchingBuckets(snap.Buckets, inferredPool, inferredWindow, rem, resetAt, resetRelative, now); poolMatched {
 			return poolChanged
 		}
 	}
@@ -1039,7 +1039,7 @@ func mergeSingleStatusBucket(snap *domain.QuotaSnapshot, created bool, bucketKey
 		if strings.EqualFold(snap.Models[i].ModelID, bucketKey) ||
 			strings.EqualFold(snap.Models[i].DisplayName, bucketKey) ||
 			(inferredPool != domain.PoolOther && snap.InferPoolForModel(snap.Models[i].ModelID) == inferredPool) {
-			if updateModelReading(&snap.Models[i], rem, resetAt) {
+			if updateModelReading(&snap.Models[i], rem, resetAt, resetRelative, now) {
 				changed = true
 			}
 			modelMatched = true
@@ -1069,6 +1069,8 @@ func updatePoolMatchingBuckets(
 	window domain.QuotaWindow,
 	rem float64,
 	resetAt *time.Time,
+	resetRelative bool,
+	now time.Time,
 ) (matched bool, changed bool) {
 	if window != domain.WindowUnknown {
 		for i := range buckets {
@@ -1078,7 +1080,7 @@ func updatePoolMatchingBuckets(
 			if buckets[i].Window != domain.WindowUnknown && buckets[i].Window != window {
 				continue
 			}
-			if updateBucketReading(&buckets[i], rem, resetAt) {
+			if updateBucketReading(&buckets[i], rem, resetAt, resetRelative, now) {
 				changed = true
 			}
 			matched = true
@@ -1099,21 +1101,21 @@ func updatePoolMatchingBuckets(
 	switch {
 	case len(unknownIdx) > 0:
 		for _, idx := range unknownIdx {
-			if updateBucketReading(&buckets[idx], rem, resetAt) {
+			if updateBucketReading(&buckets[idx], rem, resetAt, resetRelative, now) {
 				changed = true
 			}
 		}
 		return true, changed
 	case len(poolIdx) == 1:
-		return true, updateBucketReading(&buckets[poolIdx[0]], rem, resetAt)
+		return true, updateBucketReading(&buckets[poolIdx[0]], rem, resetAt, resetRelative, now)
 	case len(poolIdx) > 1:
-		return true, updateUniqueResetMatchingBucket(buckets, poolIdx, rem, resetAt)
+		return true, updateUniqueResetMatchingBucket(buckets, poolIdx, rem, resetAt, resetRelative, now)
 	default:
 		return false, false
 	}
 }
 
-func updateUniqueResetMatchingBucket(buckets []domain.QuotaBucket, poolIdx []int, rem float64, resetAt *time.Time) bool {
+func updateUniqueResetMatchingBucket(buckets []domain.QuotaBucket, poolIdx []int, rem float64, resetAt *time.Time, resetRelative bool, now time.Time) bool {
 	if resetAt == nil {
 		return false
 	}
@@ -1128,35 +1130,44 @@ func updateUniqueResetMatchingBucket(buckets []domain.QuotaBucket, poolIdx []int
 	if matchCount != 1 {
 		return false
 	}
-	return updateBucketReading(&buckets[matchedResetIdx], rem, resetAt)
+	return updateBucketReading(&buckets[matchedResetIdx], rem, resetAt, resetRelative, now)
 }
 
-func updateBucketReading(b *domain.QuotaBucket, rem float64, resetAt *time.Time) bool {
+func updateBucketReading(b *domain.QuotaBucket, rem float64, resetAt *time.Time, resetRelative bool, now time.Time) bool {
+	return applyQuotaReadingUpdate(&b.RemainingFraction, &b.ResetAt, rem, resetAt, resetRelative, now)
+}
+
+func updateModelReading(m *domain.ModelQuota, rem float64, resetAt *time.Time, resetRelative bool, now time.Time) bool {
+	return applyQuotaReadingUpdate(&m.RemainingFraction, &m.ResetAt, rem, resetAt, resetRelative, now)
+}
+
+func applyQuotaReadingUpdate(curRem *float64, curReset **time.Time, rem float64, resetAt *time.Time, resetRelative bool, now time.Time) bool {
+	if isStaleStatusReading(*curRem, *curReset, resetAt, rem, now) {
+		return false
+	}
 	changed := false
-	if math.Abs(b.RemainingFraction-rem) > 1e-9 {
-		b.RemainingFraction = rem
+	if math.Abs(*curRem-rem) > 1e-9 {
+		*curRem = rem
 		changed = true
 	}
-	if resetAt != nil && !timePtrEqual(b.ResetAt, resetAt) {
-		t := *resetAt
-		b.ResetAt = &t
-		changed = true
+	if resetAt != nil && !timePtrEqual(*curReset, resetAt) {
+		if !(resetRelative && *curReset != nil && resetTimesClose(**curReset, *resetAt, 2*time.Second)) {
+			t := *resetAt
+			*curReset = &t
+			changed = true
+		}
 	}
 	return changed
 }
 
-func updateModelReading(m *domain.ModelQuota, rem float64, resetAt *time.Time) bool {
-	changed := false
-	if math.Abs(m.RemainingFraction-rem) > 1e-9 {
-		m.RemainingFraction = rem
-		changed = true
+func isStaleStatusReading(curRem float64, curReset, incomingReset *time.Time, incomingRem float64, now time.Time) bool {
+	if curReset != nil && incomingReset != nil {
+		if !resetTimesMatch(*curReset, *incomingReset) {
+			return incomingReset.Before(*curReset)
+		}
+		return curReset.After(now) && incomingRem > curRem+1e-9
 	}
-	if resetAt != nil && !timePtrEqual(m.ResetAt, resetAt) {
-		t := *resetAt
-		m.ResetAt = &t
-		changed = true
-	}
-	return changed
+	return curReset != nil && curReset.After(now) && incomingReset == nil && incomingRem > curRem+1e-9
 }
 
 func timePtrEqual(a, b *time.Time) bool {
@@ -1170,22 +1181,31 @@ func timePtrEqual(a, b *time.Time) bool {
 }
 
 func parseStatusLineReset(b StatusLineQuotaBucket, now time.Time) *time.Time {
+	t, _ := parseStatusLineResetWithOrigin(b, now)
+	return t
+}
+
+func parseStatusLineResetWithOrigin(b StatusLineQuotaBucket, now time.Time) (resetAt *time.Time, relative bool) {
 	if t, err := quota.ParseOptionalTime(b.ResetTime); err == nil && t != nil {
-		return t
+		return t, false
 	}
 	if b.ResetInSeconds != nil && *b.ResetInSeconds > 0 {
 		utc := now.Add(time.Duration(*b.ResetInSeconds * float64(time.Second))).UTC()
-		return &utc
+		return &utc, true
 	}
-	return nil
+	return nil, false
 }
 
 func resetTimesMatch(a, b time.Time) bool {
+	return resetTimesClose(a, b, 15*time.Minute)
+}
+
+func resetTimesClose(a, b time.Time, tol time.Duration) bool {
 	diff := a.Sub(b)
 	if diff < 0 {
 		diff = -diff
 	}
-	return diff <= 15*time.Minute
+	return diff <= tol
 }
 
 func inferStatusLinePool(bucketKey string) domain.QuotaPool {
