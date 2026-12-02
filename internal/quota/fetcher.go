@@ -790,6 +790,7 @@ type TokenSyncOptions struct {
 	SetActive     bool
 	RecordUsed    bool
 	Now           time.Time
+	InitialState  *domain.StoreState
 }
 
 // UpsertTokenFromFile enrolls a new account or updates fresher credentials from tokenPath into st.
@@ -816,9 +817,15 @@ func UpsertTokenFromFile(ctx context.Context, st store.Store, tokenPath string, 
 		return "", false, nil
 	}
 
-	state, err := st.Load(ctx)
-	if err != nil {
-		return "", false, err
+	var state domain.StoreState
+	if opts.InitialState != nil {
+		state = *opts.InitialState
+	} else {
+		var loadErr error
+		state, loadErr = st.Load(ctx)
+		if loadErr != nil {
+			return "", false, loadErr
+		}
 	}
 	if targetKey, cur, exists := findManagedAccountByIdentity(state, decodedID); exists {
 		if !accountNeedsTokenSync(cur, decodedID, decodedCreds, state.ActiveKey, opts, now) {

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -26,10 +27,12 @@ import (
 )
 
 const (
-	transcriptTailBytes   = 16 * 1024
-	statusLineStoreBudget = 300 * time.Millisecond
-	stopHookDedupWindow   = 15 * time.Second
-	maxReasonLen          = 160
+	transcriptTailBytes       = 16 * 1024
+	statusLineStoreBudget     = 300 * time.Millisecond
+	sessionStartRefreshBudget = 4 * time.Second
+	sessionStartFreshWindow   = 15 * time.Second
+	stopHookDedupWindow       = 15 * time.Second
+	maxReasonLen              = 160
 )
 
 // HookInput captures the camelCase JSON payload delivered by agy on hook stdin.
@@ -99,6 +102,7 @@ type HandlerConfig struct {
 	Store    store.Store
 	Selector selector.Selector
 	OAuth    oauth.OAuthClient
+	Fetcher  quota.QuotaFetcher
 	Now      func() time.Time
 }
 
@@ -107,6 +111,7 @@ type Handler struct {
 	store    store.Store
 	selector selector.Selector
 	oauth    oauth.OAuthClient
+	fetcher  quota.QuotaFetcher
 	now      func() time.Time
 }
 
@@ -124,6 +129,7 @@ func NewHandler(cfg HandlerConfig) *Handler {
 		store:    cfg.Store,
 		selector: sel,
 		oauth:    cfg.OAuth,
+		fetcher:  cfg.Fetcher,
 		now:      nowFn,
 	}
 }
@@ -157,9 +163,22 @@ func (h *Handler) HandleSessionStart(ctx context.Context, stdin []byte) ([]byte,
 	}
 	syncCancel()
 
-	state, err := h.store.Load(ctx)
+	loadCtx, loadCancel := statusLineStoreContext(ctx)
+	state, err := h.store.Load(loadCtx)
+	loadCancel()
 	if err != nil || len(state.Accounts) == 0 {
 		return marshalJSONLine(SessionStartOutput{})
+	}
+
+	if h.fetcher != nil && shouldRefreshOnSessionStart(now) {
+		refreshCtx, refreshCancel := context.WithTimeout(store.WithNoSync(ctx), sessionStartRefreshBudget)
+		_, _ = quota.RefreshAndFetchAll(refreshCtx, h.store, h.oauth, h.fetcher, nil, quota.FetchOptions{Now: now})
+		refreshCancel()
+		reloadCtx, reloadCancel := statusLineStoreContext(ctx)
+		if refreshedState, reloadErr := h.store.Load(reloadCtx); reloadErr == nil && len(refreshedState.Accounts) > 0 {
+			state = refreshedState
+		}
+		reloadCancel()
 	}
 
 	paths := h.store.Paths()
@@ -379,17 +398,22 @@ func (h *Handler) HandleStatusLine(ctx context.Context, stdin []byte) (string, e
 	defer cancel()
 
 	paths := h.store.Paths()
+	state, err := h.store.Load(storeCtx)
+	if err != nil {
+		return sanitizeMultiLine(renderStatusWithoutStore(input, now)), nil
+	}
+
 	if os.Getenv("MULTI_ANTI_ISOLATED") != "1" && strings.TrimSpace(input.Email) != "" {
-		_, _, _ = quota.UpsertTokenFromFile(storeCtx, h.store, paths.NativeAgyTokenPath(), quota.TokenSyncOptions{
+		if _, changed, _ := quota.UpsertTokenFromFile(storeCtx, h.store, paths.NativeAgyTokenPath(), quota.TokenSyncOptions{
 			ExpectedEmail: input.Email,
 			SetActive:     true,
 			Now:           now,
-		})
-	}
-
-	state, err := h.store.Load(ctx)
-	if err != nil {
-		return sanitizeMultiLine(renderStatusWithoutStore(input, now)), nil
+			InitialState:  &state,
+		}); changed {
+			if reloaded, reloadErr := h.store.Load(storeCtx); reloadErr == nil {
+				state = reloaded
+			}
+		}
 	}
 
 	activeKey := resolveStatusLineAccountKey(paths, state, input.Email)
@@ -400,6 +424,22 @@ func (h *Handler) HandleStatusLine(ctx context.Context, stdin []byte) (string, e
 	}
 
 	return sanitizeMultiLine(h.renderStatusLine(state, activeKey, input, now)), nil
+}
+
+func shouldRefreshOnSessionStart(now time.Time) bool {
+	if strings.TrimSpace(os.Getenv("MULTI_ANTI_NO_REFRESH")) == "1" {
+		return false
+	}
+	if raw := strings.TrimSpace(os.Getenv("MULTI_ANTI_REFRESHED_AT")); raw != "" {
+		if sec, err := strconv.ParseInt(raw, 10, 64); err == nil && sec > 0 {
+			refreshedAt := time.Unix(sec, 0).UTC()
+			delta := now.Sub(refreshedAt)
+			if delta >= 0 && delta < sessionStartFreshWindow {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isFileAuthSyncActive() bool {

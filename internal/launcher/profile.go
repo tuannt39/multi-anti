@@ -88,14 +88,12 @@ func PrepareLaunch(
 		return PreparedLaunch{}, err
 	}
 
+	refreshedQuotas := false
 	if !opts.NoRefresh && fetcher != nil {
-		var refreshKeys []domain.AccountKey
-		if explicitKey != "" {
-			refreshKeys = []domain.AccountKey{explicitKey}
-		}
-		if _, err := quota.RefreshAndFetchAll(ctx, st, oauthClient, fetcher, refreshKeys, quota.FetchOptions{Now: now}); err != nil {
+		if _, err := quota.RefreshAndFetchAll(ctx, st, oauthClient, fetcher, nil, quota.FetchOptions{Now: now}); err != nil {
 			return PreparedLaunch{}, fmt.Errorf("refresh quotas: %w", err)
 		}
+		refreshedQuotas = true
 	}
 
 	paths := st.Paths()
@@ -220,6 +218,7 @@ func PrepareLaunch(
 		stagedPath = paths.NativeAgyTokenPath()
 		childEnv = buildDefaultEnv(paths, chosen.Key)
 	}
+	childEnv = withLauncherRefreshEnv(childEnv, opts.NoRefresh, refreshedQuotas, now)
 
 	updatedState, err := st.Update(ctx, func(s *domain.StoreState) error {
 		acc, ok := s.Accounts[chosen.Key]
@@ -516,6 +515,28 @@ func mergeEnv(base, extra []string) []string {
 		}
 	}
 	return merged
+}
+
+func withLauncherRefreshEnv(env []string, noRefresh, refreshed bool, now time.Time) []string {
+	filtered := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		norm := envKeyNorm(k)
+		if norm == envKeyNorm("MULTI_ANTI_REFRESHED_AT") || norm == envKeyNorm("MULTI_ANTI_NO_REFRESH") {
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	if refreshed {
+		return append(filtered, fmt.Sprintf("MULTI_ANTI_REFRESHED_AT=%d", now.UTC().Unix()))
+	}
+	if noRefresh {
+		return append(filtered, "MULTI_ANTI_NO_REFRESH=1")
+	}
+	return filtered
 }
 
 func envKeyNorm(k string) string {

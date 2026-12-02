@@ -7,13 +7,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/tuannt/multi-anti/internal/domain"
 	"github.com/tuannt/multi-anti/internal/oauth"
 	"github.com/tuannt/multi-anti/internal/platform"
+	"github.com/tuannt/multi-anti/internal/quota"
 	"github.com/tuannt/multi-anti/internal/store"
 )
 
@@ -46,6 +49,8 @@ func setupIsolatedHookEnv(t *testing.T) (platform.Paths, *store.FileStore) {
 	t.Setenv("MULTI_ANTI_MANAGED", "")
 	t.Setenv("MULTI_ANTI_RUN_ID", "")
 	t.Setenv("SSH_TTY", "")
+	t.Setenv("MULTI_ANTI_REFRESHED_AT", "")
+	t.Setenv("MULTI_ANTI_NO_REFRESH", "")
 
 	paths, err := platform.ResolvePaths()
 	if err != nil {
@@ -1758,5 +1763,232 @@ func TestHandleStatusLineIgnoresStaleHigherQuotaInSameResetWindow(t *testing.T) 
 	}
 	if !strings.Contains(out, "100%/-") {
 		t.Fatalf("expected rendered output to show 100%%/-, got:\n%s", out)
+	}
+}
+
+type stubQuotaFetcher struct {
+	mu      sync.Mutex
+	tokens  []string
+	fetchFn func(ctx context.Context, accessToken string, opts quota.FetchOptions) (domain.QuotaSnapshot, error)
+}
+
+func (f *stubQuotaFetcher) Fetch(ctx context.Context, accessToken string, opts quota.FetchOptions) (domain.QuotaSnapshot, error) {
+	f.mu.Lock()
+	f.tokens = append(f.tokens, accessToken)
+	f.mu.Unlock()
+	if f.fetchFn != nil {
+		return f.fetchFn(ctx, accessToken, opts)
+	}
+	return domain.QuotaSnapshot{
+		FetchedAt: opts.Now,
+		Source:    domain.QuotaSourceSummary,
+		Tier:      domain.TierPro,
+		Buckets: []domain.QuotaBucket{
+			{GroupID: "gemini-5h", DisplayName: "Gemini 5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: 0.90},
+		},
+	}, nil
+}
+
+func (f *stubQuotaFetcher) calls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.tokens))
+	copy(out, f.tokens)
+	return out
+}
+
+type countingStore struct {
+	*store.FileStore
+	mu        sync.Mutex
+	loadCount int
+	deadlines []bool
+}
+
+func (s *countingStore) Load(ctx context.Context) (domain.StoreState, error) {
+	_, hasDeadline := ctx.Deadline()
+	s.mu.Lock()
+	s.loadCount++
+	s.deadlines = append(s.deadlines, hasDeadline)
+	s.mu.Unlock()
+	return s.FileStore.Load(ctx)
+}
+
+func (s *countingStore) loads() (int, []bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := make([]bool, len(s.deadlines))
+	copy(d, s.deadlines)
+	return s.loadCount, d
+}
+
+func TestHandleSessionStartRefreshesAllAccounts(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 2, 8, 30, 0, 0, time.UTC)
+
+	t.Run("refreshes all non-disabled accounts and updates user_markdown", func(t *testing.T) {
+		paths, st := setupIsolatedHookEnv(t)
+		a := makeHookAccount("alice@example.com", 0.40, "tok-alice", "ref-alice", now.Add(time.Hour))
+		b := makeHookAccount("bob@example.com", 0.30, "tok-bob", "ref-bob", now.Add(time.Hour))
+		writeNativeToken(t, paths, a)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = a.Key
+			s.Accounts[a.Key] = a
+			s.Accounts[b.Key] = b
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		fetcher := &stubQuotaFetcher{
+			fetchFn: func(_ context.Context, accessToken string, opts quota.FetchOptions) (domain.QuotaSnapshot, error) {
+				rem := 0.95
+				if accessToken == "tok-bob" {
+					rem = 0.85
+				}
+				return domain.QuotaSnapshot{
+					FetchedAt: opts.Now,
+					Source:    domain.QuotaSourceSummary,
+					Tier:      domain.TierPro,
+					Buckets: []domain.QuotaBucket{
+						{GroupID: "gemini-5h", DisplayName: "Gemini 5-Hour", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: rem},
+					},
+				}, nil
+			},
+		}
+
+		h := NewHandler(HandlerConfig{Store: st, Fetcher: fetcher, Now: func() time.Time { return now }})
+		out, err := h.HandleSessionStart(ctx, []byte(`{"conversationId":"c-refresh","modelName":"gemini-2.5-pro"}`))
+		if err != nil {
+			t.Fatalf("HandleSessionStart() error = %v", err)
+		}
+
+		calls := fetcher.calls()
+		if len(calls) != 2 {
+			t.Fatalf("expected 2 fetch calls, got %d (%v)", len(calls), calls)
+		}
+
+		stAfter, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := stAfter.Accounts[a.Key].Quota.Buckets[0].RemainingFraction; got != 0.95 {
+			t.Fatalf("alice remaining = %v, want 0.95", got)
+		}
+		if got := stAfter.Accounts[b.Key].Quota.Buckets[0].RemainingFraction; got != 0.85 {
+			t.Fatalf("bob remaining = %v, want 0.85", got)
+		}
+		if !strings.Contains(string(out), "95% remaining") {
+			t.Fatalf("expected refreshed quota in session-start output, got: %s", out)
+		}
+	})
+
+	t.Run("skips refresh within fresh window, refreshes after expiry, and respects no-refresh", func(t *testing.T) {
+		paths, st := setupIsolatedHookEnv(t)
+		a := makeHookAccount("alice@example.com", 0.40, "tok-alice", "ref-alice", now.Add(time.Hour))
+		b := makeHookAccount("bob@example.com", 0.30, "tok-bob", "ref-bob", now.Add(time.Hour))
+		writeNativeToken(t, paths, a)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = a.Key
+			s.Accounts[a.Key] = a
+			s.Accounts[b.Key] = b
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		fetcher := &stubQuotaFetcher{}
+		h := NewHandler(HandlerConfig{Store: st, Fetcher: fetcher, Now: func() time.Time { return now }})
+
+		t.Setenv("MULTI_ANTI_REFRESHED_AT", strconv.FormatInt(now.Add(-5*time.Second).Unix(), 10))
+		if _, err := h.HandleSessionStart(ctx, []byte(`{"conversationId":"c-dedup"}`)); err != nil {
+			t.Fatalf("HandleSessionStart(dedup) error = %v", err)
+		}
+		if calls := fetcher.calls(); len(calls) != 0 {
+			t.Fatalf("expected 0 fetch calls within fresh window, got %v", calls)
+		}
+
+		t.Setenv("MULTI_ANTI_REFRESHED_AT", strconv.FormatInt(now.Add(-20*time.Second).Unix(), 10))
+		if _, err := h.HandleSessionStart(ctx, []byte(`{"conversationId":"c-expired"}`)); err != nil {
+			t.Fatalf("HandleSessionStart(expired) error = %v", err)
+		}
+		if calls := fetcher.calls(); len(calls) != 2 {
+			t.Fatalf("expected 2 fetch calls after fresh window expired, got %v", calls)
+		}
+
+		t.Setenv("MULTI_ANTI_REFRESHED_AT", "")
+		t.Setenv("MULTI_ANTI_NO_REFRESH", "1")
+		if _, err := h.HandleSessionStart(ctx, []byte(`{"conversationId":"c-norefresh"}`)); err != nil {
+			t.Fatalf("HandleSessionStart(no-refresh) error = %v", err)
+		}
+		if calls := fetcher.calls(); len(calls) != 2 {
+			t.Fatalf("expected no additional fetch calls with MULTI_ANTI_NO_REFRESH=1, got %v", calls)
+		}
+	})
+
+	t.Run("degrades gracefully when fetcher fails", func(t *testing.T) {
+		paths, st := setupIsolatedHookEnv(t)
+		a := makeHookAccount("alice@example.com", 0.40, "tok-alice", "ref-alice", now.Add(time.Hour))
+		writeNativeToken(t, paths, a)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = a.Key
+			s.Accounts[a.Key] = a
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		fetcher := &stubQuotaFetcher{
+			fetchFn: func(_ context.Context, _ string, _ quota.FetchOptions) (domain.QuotaSnapshot, error) {
+				return domain.QuotaSnapshot{}, errors.New("network down")
+			},
+		}
+		h := NewHandler(HandlerConfig{Store: st, Fetcher: fetcher, Now: func() time.Time { return now }})
+		out, err := h.HandleSessionStart(ctx, []byte(`{"conversationId":"c-fail","modelName":"gemini-2.5-pro"}`))
+		if err != nil {
+			t.Fatalf("HandleSessionStart(fetch error) error = %v", err)
+		}
+		if !json.Valid(out) {
+			t.Fatalf("invalid JSON output: %s", out)
+		}
+		if !strings.Contains(string(out), "alice@example.com") || !strings.Contains(string(out), "40% remaining") {
+			t.Fatalf("expected cached fallback output, got: %s", out)
+		}
+	})
+}
+
+func TestHandleStatusLineLoadsStateOnceWhenUnchanged(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 2, 8, 30, 0, 0, time.UTC)
+
+	paths, rawStore := setupIsolatedHookEnv(t)
+	cs := &countingStore{FileStore: rawStore}
+	a := makeHookAccount("alice@example.com", 0.80, "tok-a", "ref-a", now.Add(time.Hour))
+	b := makeHookAccount("bob@example.com", 0.90, "tok-b", "ref-b", now.Add(time.Hour))
+	writeNativeToken(t, paths, a)
+
+	if _, err := rawStore.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = a.Key
+		s.Accounts[a.Key] = a
+		s.Accounts[b.Key] = b
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandler(HandlerConfig{Store: cs, Now: func() time.Time { return now }})
+	out, err := h.HandleStatusLine(ctx, []byte(`{"email":"alice@example.com","quota":{"gemini-5h":{"remaining_fraction":0.80}}}`))
+	if err != nil {
+		t.Fatalf("HandleStatusLine() error = %v", err)
+	}
+	if !strings.Contains(out, "alice@example.com") || !strings.Contains(out, "bob@example.com") {
+		t.Fatalf("unexpected statusline output:\n%s", out)
+	}
+
+	count, deadlines := cs.loads()
+	if count != 1 {
+		t.Fatalf("Store.Load called %d times, want 1", count)
+	}
+	if len(deadlines) != 1 || !deadlines[0] {
+		t.Fatalf("Store.Load deadlines = %v, want [true]", deadlines)
 	}
 }

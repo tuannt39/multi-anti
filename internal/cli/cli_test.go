@@ -87,6 +87,8 @@ func setupCLIEnv(t *testing.T) (platform.Paths, *store.FileStore) {
 	t.Setenv("MULTI_ANTI_MANAGED", "")
 	t.Setenv("MULTI_ANTI_RUN_ID", "")
 	t.Setenv("SSH_TTY", "")
+	t.Setenv("MULTI_ANTI_REFRESHED_AT", "")
+	t.Setenv("MULTI_ANTI_NO_REFRESH", "")
 
 	paths, err := platform.ResolvePaths()
 	if err != nil {
@@ -2976,5 +2978,75 @@ func TestResetTimeFullDisplayLocalTimezoneAndJSON(t *testing.T) {
 	}
 	if av.Quota == nil || av.Quota.FetchedAtLocal != "2026-11-26 18:50:00 +07:00" || len(av.Quota.Buckets) != 4 {
 		t.Fatalf("accounts --json missing full quota.buckets: %+v", av.Quota)
+	}
+}
+
+func TestHookSessionStartRefreshesAllAccounts(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 2, 8, 30, 0, 0, time.UTC)
+	paths, st := setupCLIEnv(t)
+
+	alice := makeAccount("alice@example.com", 0.40, 0.80, "at-alice", "rt-alice", now.Add(time.Hour))
+	bob := makeAccount("bob@example.com", 0.30, 0.90, "at-bob", "rt-bob", now.Add(time.Hour))
+	rawNative, err := oauth.EncodeAgyTokenFile(alice.Email, alice.Creds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := platform.WriteFileAtomic(paths.NativeAgyTokenPath(), rawNative, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = alice.Key
+		s.Accounts[alice.Key] = alice
+		s.Accounts[bob.Key] = bob
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fetcher := &stubFetcher{
+		fetchFn: func(_ context.Context, accessToken string, opts quota.FetchOptions) (domain.QuotaSnapshot, error) {
+			rem := 0.88
+			if accessToken == "at-bob" {
+				rem = 0.66
+			}
+			return domain.QuotaSnapshot{
+				FetchedAt: opts.Now,
+				Source:    domain.QuotaSourceSummary,
+				Tier:      domain.TierPro,
+				Buckets: []domain.QuotaBucket{
+					{GroupID: "gemini-5h", DisplayName: "Gemini 5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: rem},
+					{GroupID: "3p-5h", DisplayName: "3P 5h", Pool: domain.Pool3P, Window: domain.Window5h, RemainingFraction: 1.0},
+				},
+			}, nil
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := Run(ctx, []string{"hook", "session-start"}, Config{
+		Store:   st,
+		OAuth:   &stubOAuth{},
+		Fetcher: fetcher,
+		Stdin:   strings.NewReader(`{"conversationId":"conv-refresh","modelName":"gemini-2.5-pro"}`),
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+		Now:     func() time.Time { return now },
+	})
+	if code != 0 {
+		t.Fatalf("hook session-start failed code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "88% remaining") {
+		t.Fatalf("expected refreshed quota in stdout, got: %s", stdout.String())
+	}
+
+	stAfter, err := st.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stAfter.Accounts[alice.Key].Quota.Buckets[0].RemainingFraction; got != 0.88 {
+		t.Fatalf("alice gemini-5h remaining = %v, want 0.88", got)
+	}
+	if got := stAfter.Accounts[bob.Key].Quota.Buckets[0].RemainingFraction; got != 0.66 {
+		t.Fatalf("bob gemini-5h remaining = %v, want 0.66", got)
 	}
 }

@@ -50,9 +50,11 @@ boilerplate paragraphs.
 
 ## Automatic rotation behavior
 
-1. On `SessionStart`, the plugin displays the active account, cooldown duration,
-   remaining pool percentage with active reset countdown, and available standby
-   count.
+1. On `SessionStart`, the plugin refreshes latest quotas for all non-disabled
+   accounts within a 4s budget (unless `multi-anti run` already refreshed within
+   15s or used `--no-refresh`), then displays the active account, cooldown
+   duration, remaining pool percentage with active reset countdown, and
+   available standby count.
 2. On `Stop` with a quota exhaustion error (`429`, `RESOURCE_EXHAUSTED`, spend
    cap, or window limit), the hook resolves subagent `conversationId`s to the
    root conversation, marks the current account in cooldown, stages the next

@@ -657,15 +657,17 @@ func readValidAgyLoginToken(tokenPath string) (domain.AccountIdentity, domain.Ac
 
 func buildAgyLoginEnv(base []string, tmpHome string) []string {
 	removeKeys := map[string]bool{
-		envKeyNorm("MULTI_ANTI_MANAGED"):  true,
-		envKeyNorm("MULTI_ANTI_ACCOUNT"):  true,
-		envKeyNorm("MULTI_ANTI_ISOLATED"): true,
-		envKeyNorm("MULTI_ANTI_RUN_ID"):   true,
-		envKeyNorm("MULTI_ANTI_HOME"):     true,
-		envKeyNorm("MULTI_ANTI_AGY_HOME"): true,
-		envKeyNorm("HOME"):                true,
-		envKeyNorm("USERPROFILE"):         true,
-		envKeyNorm("SSH_TTY"):             true,
+		envKeyNorm("MULTI_ANTI_MANAGED"):      true,
+		envKeyNorm("MULTI_ANTI_ACCOUNT"):      true,
+		envKeyNorm("MULTI_ANTI_ISOLATED"):     true,
+		envKeyNorm("MULTI_ANTI_RUN_ID"):       true,
+		envKeyNorm("MULTI_ANTI_HOME"):         true,
+		envKeyNorm("MULTI_ANTI_AGY_HOME"):     true,
+		envKeyNorm("MULTI_ANTI_REFRESHED_AT"): true,
+		envKeyNorm("MULTI_ANTI_NO_REFRESH"):   true,
+		envKeyNorm("HOME"):                    true,
+		envKeyNorm("USERPROFILE"):             true,
+		envKeyNorm("SSH_TTY"):                 true,
 	}
 	overrides := []string{
 		"HOME=" + tmpHome,
@@ -2276,6 +2278,7 @@ func (a *App) cmdHook(ctx context.Context, args []string) int {
 		Store:    st,
 		Selector: a.selector,
 		OAuth:    a.oauth,
+		Fetcher:  a.fetcher,
 		Now:      a.now,
 	})
 

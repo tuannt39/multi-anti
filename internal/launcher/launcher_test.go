@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -70,6 +72,8 @@ func setupLauncherEnv(t *testing.T) (realHome string, paths platform.Paths, st *
 	t.Setenv("MULTI_ANTI_HOME", filepath.Join(tmp, "data"))
 	t.Setenv("MULTI_ANTI_AGY_HOME", filepath.Join(tmp, "agy-home"))
 	t.Setenv("MULTI_ANTI_RUN_ID", "")
+	t.Setenv("MULTI_ANTI_REFRESHED_AT", "")
+	t.Setenv("MULTI_ANTI_NO_REFRESH", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("XDG_DATA_HOME", "")
 	t.Setenv("XDG_CACHE_HOME", "")
@@ -1189,4 +1193,95 @@ func main() {
 			t.Fatalf("unexpected RunResult on foreign signal: %+v", res)
 		}
 	})
+}
+
+func TestPrepareLaunchExplicitAccountRefreshesAllAccounts(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 2, 8, 30, 0, 0, time.UTC)
+	_, _, st := setupLauncherEnv(t)
+
+	alice := makeLauncherAccount("alice@example.com", 0.40, "tok-alice", "ref-alice", now.Add(time.Hour))
+	bob := makeLauncherAccount("bob@example.com", 0.30, "tok-bob", "ref-bob", now.Add(time.Hour))
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.Accounts[alice.Key] = alice
+		s.Accounts[bob.Key] = bob
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var fetched []string
+	fetcher := &stubFetcher{
+		fetchFn: func(_ context.Context, token string, opts quota.FetchOptions) (domain.QuotaSnapshot, error) {
+			mu.Lock()
+			fetched = append(fetched, token)
+			mu.Unlock()
+			rem := 0.91
+			if token == "tok-bob" {
+				rem = 0.77
+			}
+			return domain.QuotaSnapshot{
+				FetchedAt: opts.Now,
+				Source:    domain.QuotaSourceSummary,
+				Tier:      domain.TierPro,
+				Buckets: []domain.QuotaBucket{
+					{GroupID: "gemini-5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: rem},
+				},
+			}, nil
+		},
+	}
+
+	t.Setenv("MULTI_ANTI_NO_REFRESH", "1")
+	prepared, err := PrepareLaunch(ctx, st, &stubOAuth{}, fetcher, selector.NewDefaultSelector(), PrepareOptions{
+		Account: alice.Key,
+		Now:     now,
+	})
+	if err != nil {
+		t.Fatalf("PrepareLaunch(explicit) error = %v", err)
+	}
+	if prepared.Account.Key != alice.Key {
+		t.Fatalf("selected account = %q, want %q", prepared.Account.Key, alice.Key)
+	}
+	if len(fetched) != 2 {
+		t.Fatalf("expected both accounts refreshed, got tokens=%v", fetched)
+	}
+
+	stAfter, err := st.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stAfter.Accounts[alice.Key].Quota.Buckets[0].RemainingFraction; got != 0.91 {
+		t.Fatalf("alice remaining = %v, want 0.91", got)
+	}
+	if got := stAfter.Accounts[bob.Key].Quota.Buckets[0].RemainingFraction; got != 0.77 {
+		t.Fatalf("bob remaining = %v, want 0.77", got)
+	}
+
+	envMap := envSliceToMap(prepared.Env)
+	wantTS := fmt.Sprintf("%d", now.UTC().Unix())
+	if envMap["MULTI_ANTI_REFRESHED_AT"] != wantTS {
+		t.Fatalf("MULTI_ANTI_REFRESHED_AT = %q, want %q", envMap["MULTI_ANTI_REFRESHED_AT"], wantTS)
+	}
+	if _, hasNoRefresh := envMap["MULTI_ANTI_NO_REFRESH"]; hasNoRefresh {
+		t.Fatalf("unexpected MULTI_ANTI_NO_REFRESH in child env when refreshed")
+	}
+
+	t.Setenv("MULTI_ANTI_NO_REFRESH", "")
+	t.Setenv("MULTI_ANTI_REFRESHED_AT", "999")
+	preparedNoRefresh, err := PrepareLaunch(ctx, st, &stubOAuth{}, fetcher, selector.NewDefaultSelector(), PrepareOptions{
+		Account:   bob.Key,
+		NoRefresh: true,
+		Now:       now,
+	})
+	if err != nil {
+		t.Fatalf("PrepareLaunch(NoRefresh) error = %v", err)
+	}
+	envNoRefresh := envSliceToMap(preparedNoRefresh.Env)
+	if envNoRefresh["MULTI_ANTI_NO_REFRESH"] != "1" {
+		t.Fatalf("MULTI_ANTI_NO_REFRESH = %q, want 1", envNoRefresh["MULTI_ANTI_NO_REFRESH"])
+	}
+	if _, hasRefreshedAt := envNoRefresh["MULTI_ANTI_REFRESHED_AT"]; hasRefreshedAt {
+		t.Fatalf("unexpected MULTI_ANTI_REFRESHED_AT when NoRefresh=true")
+	}
 }
