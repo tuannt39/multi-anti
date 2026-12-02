@@ -5,17 +5,23 @@ on:
     tags:
       - 'v*'
 
-permissions:
-  contents: write
-
 concurrency:
   group: release-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
+  ci:
+    name: CI
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   release:
     name: Build and publish release
+    needs: ci
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -25,11 +31,6 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-
-      - name: Run vet and unit tests
-        run: |
-          go vet ./...
-          go test -count=1 ./...
 
       - name: Build release binaries for Linux and Windows
         shell: bash

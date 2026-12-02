@@ -604,11 +604,17 @@ func TestQuotaLiveCachedModelsWatchAndJSON(t *testing.T) {
 	}
 
 	stdout.Reset()
-	watchCtx, cancel := context.WithTimeout(ctx, 45*time.Millisecond)
+	watchCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
 	defer cancel()
-	code = Run(watchCtx, []string{"quota", "--cached", "--watch", "15ms"}, cfg)
+	code = Run(watchCtx, []string{"quota", "--cached", "--watch", "25ms"}, cfg)
 	if code != 0 {
 		t.Fatalf("quota --watch exited with code %d, stderr=%s", code, stderr.String())
+	}
+
+	canceledCtx, cancelCanceled := context.WithCancel(ctx)
+	cancelCanceled()
+	if code := Run(canceledCtx, []string{"quota", "--cached", "--watch", "15ms"}, cfg); code != 0 {
+		t.Fatalf("quota --watch with canceled context exited with code %d, stderr=%s", code, stderr.String())
 	}
 }
 

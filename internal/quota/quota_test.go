@@ -511,9 +511,21 @@ func TestRefreshAndFetchAll(t *testing.T) {
 			},
 		}
 
-		fetcher := &stubFetcher{
+		var overlapOnce sync.Once
+		overlapReached := make(chan struct{})
+		var fetcher *stubFetcher
+		fetcher = &stubFetcher{
 			fetchFn: func(_ context.Context, token string, opts FetchOptions) (domain.QuotaSnapshot, error) {
-				time.Sleep(25 * time.Millisecond)
+				if fetcher.active.Load() >= 2 {
+					overlapOnce.Do(func() { close(overlapReached) })
+				} else {
+					timer := time.NewTimer(250 * time.Millisecond)
+					select {
+					case <-overlapReached:
+						timer.Stop()
+					case <-timer.C:
+					}
+				}
 				return domain.QuotaSnapshot{
 					FetchedAt: opts.Now,
 					Source:    domain.QuotaSourceSummary,

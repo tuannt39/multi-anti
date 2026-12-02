@@ -1174,6 +1174,9 @@ func (a *App) cmdQuota(ctx context.Context, args []string) int {
 	}
 
 	if err := runOnce(); err != nil {
+		if watchSet && ctx.Err() != nil {
+			return 0
+		}
 		return a.fail(err)
 	}
 	if !watchSet {

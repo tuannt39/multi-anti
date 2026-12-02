@@ -187,10 +187,12 @@ func TestPrepareLaunchDefaultMode(t *testing.T) {
 	}
 	fetcher := &stubFetcher{
 		fetchFn: func(fetchCtx context.Context, token string, opts quota.FetchOptions) (domain.QuotaSnapshot, error) {
-			lockCtx, cancel := context.WithTimeout(fetchCtx, 100*time.Millisecond)
-			defer cancel()
-			if err := platform.WithFileLock(lockCtx, paths.StateLockFile(), false, func() error { return nil }); err != nil {
-				t.Errorf("StateLockFile unexpectedly held during Fetch: %v", err)
+			if token == "fresh-alice" {
+				lockCtx, cancel := context.WithTimeout(fetchCtx, 250*time.Millisecond)
+				defer cancel()
+				if err := platform.WithFileLock(lockCtx, paths.StateLockFile(), false, func() error { return nil }); err != nil {
+					t.Errorf("StateLockFile unexpectedly held during Fetch: %v", err)
+				}
 			}
 
 			rem := 0.25

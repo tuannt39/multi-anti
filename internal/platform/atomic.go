@@ -90,6 +90,9 @@ func writeFileAtomic(ctx context.Context, path string, data []byte, secret, sync
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close temp file %q: %w", tmpPath, err)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if err := applyFilePermissions(tmpPath, secret); err != nil {
 		return fmt.Errorf("apply permissions on %q: %w", tmpPath, err)
