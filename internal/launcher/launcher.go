@@ -242,18 +242,25 @@ func Run(
 
 		captured := capBuf.String()
 		exhausted, retryDur := selector.IsQuotaExhaustedError(captured)
-		if !exhausted {
+		authExpired := !exhausted && selector.IsAuthExpiredError(captured)
+		if !exhausted && !authExpired {
 			return result, nil
 		}
 
 		switchAt := nowFn().UTC()
-		markHeadlessCooldown(ctx, st, prepared.Account.Key, opts.TargetPool, opts.Model, retryDur, switchAt)
+		reason := "headless quota exhausted"
+		if authExpired {
+			markHeadlessNeedsReauth(ctx, st, prepared.Account.Key, switchAt)
+			reason = "headless auth/token expired"
+		} else {
+			markHeadlessCooldown(ctx, st, prepared.Account.Key, opts.TargetPool, opts.Model, retryDur, switchAt)
+		}
 		excluded[prepared.Account.Key] = true
 		nextAccount = ""
 		switchesUsed++
 		pending = &pendingSwitch{
 			fromKey: prepared.Account.Key,
-			reason:  "headless quota exhausted",
+			reason:  reason,
 			trigger: "launcher_headless",
 			at:      switchAt,
 		}
@@ -273,8 +280,28 @@ func prepareWithFallback(
 	if err == nil || !allowFallback || opts.Account == "" || ctx.Err() != nil {
 		return prepared, err
 	}
+	excluded := make(map[domain.AccountKey]bool, len(opts.Exclude)+1)
+	for k, v := range opts.Exclude {
+		if v {
+			excluded[k] = true
+		}
+	}
+	excluded[opts.Account] = true
+	opts.Exclude = excluded
 	opts.Account = ""
 	return PrepareLaunch(ctx, st, oauthClient, fetcher, sel, opts)
+}
+
+func markHeadlessNeedsReauth(ctx context.Context, st store.Store, key domain.AccountKey, now time.Time) {
+	_, _ = st.Update(ctx, func(s *domain.StoreState) error {
+		acc, ok := s.Accounts[key]
+		if !ok {
+			return nil
+		}
+		selector.MarkAccountNeedsReauth(&acc, "auth/token expired (headless)", now)
+		s.Accounts[key] = acc
+		return nil
+	})
 }
 
 func markHeadlessCooldown(
@@ -402,7 +429,12 @@ func runInteractiveWithSignalWatch(
 			}
 			terminateInteractiveChild(cmd, waitCh)
 			if stderr != nil {
-				fmt.Fprintf(stderr, "\n[multi-anti] Quota exhausted on %s; switching to %s and continuing session...\n", fromKey, s.ToKey)
+				reasonLower := strings.ToLower(s.Reason)
+				if strings.Contains(reasonLower, "auth") || strings.Contains(reasonLower, "token") {
+					fmt.Fprintf(stderr, "\n[multi-anti] Auth/token expired on %s; switching to %s and continuing session...\n", fromKey, s.ToKey)
+				} else {
+					fmt.Fprintf(stderr, "\n[multi-anti] Quota exhausted on %s; switching to %s and continuing session...\n", fromKey, s.ToKey)
+				}
 			}
 			return s, true, nil
 		}

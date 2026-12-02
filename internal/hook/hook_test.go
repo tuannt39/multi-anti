@@ -1992,3 +1992,144 @@ func TestHandleStatusLineLoadsStateOnceWhenUnchanged(t *testing.T) {
 		t.Fatalf("Store.Load deadlines = %v, want [true]", deadlines)
 	}
 }
+
+func TestHandleStopAuthExpiredAndBroaderDetection(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 2, 8, 45, 0, 0, time.UTC)
+
+	t.Run("UNAUTHENTICATED invalid_grant marks needs_reauth, preserves quota, stages next, writes auth signal", func(t *testing.T) {
+		paths, st := setupIsolatedHookEnv(t)
+		a := makeHookAccount("alice@example.com", 0.65, "tok-a", "ref-a", now.Add(time.Hour))
+		b := makeHookAccount("bob@example.com", 0.80, "tok-b", "ref-b", now.Add(time.Hour))
+		writeNativeToken(t, paths, a)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = a.Key
+			s.Accounts[a.Key] = a
+			s.Accounts[b.Key] = b
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		stdin, _ := json.Marshal(HookInput{
+			ConversationID:    "conv-auth-1",
+			ModelName:         "gemini-2.5-pro",
+			TerminationReason: "ERROR",
+			Error:             "UNAUTHENTICATED: oauth2: cannot fetch token (invalid_grant)",
+		})
+		out, err := h.HandleStop(ctx, stdin)
+		if err != nil {
+			t.Fatalf("HandleStop() error = %v", err)
+		}
+
+		var stopOut StopOutput
+		if err := json.Unmarshal(out, &stopOut); err != nil {
+			t.Fatalf("Unmarshal StopOutput error = %v", err)
+		}
+		if stopOut.Decision != "allow" || !strings.Contains(stopOut.Reason, "bob@example.com") || !strings.Contains(stopOut.Reason, "auth expired") {
+			t.Fatalf("unexpected StopOutput: %+v", stopOut)
+		}
+
+		stAfter, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stAfter.ActiveKey != b.Key {
+			t.Fatalf("ActiveKey = %q, want %q", stAfter.ActiveKey, b.Key)
+		}
+		aliceAfter := stAfter.Accounts[a.Key]
+		if aliceAfter.Health.Status != domain.HealthNeedsReauth || aliceAfter.Health.CooldownUntil != nil || !strings.Contains(aliceAfter.Health.Reason, "auth/token expired") {
+			t.Fatalf("alice health = %+v, want HealthNeedsReauth", aliceAfter.Health)
+		}
+		if aliceAfter.Quota.Buckets[0].RemainingFraction != 0.65 {
+			t.Fatalf("alice quota modified on auth error: %v, want 0.65", aliceAfter.Quota.Buckets[0].RemainingFraction)
+		}
+
+		stagedRaw, err := os.ReadFile(paths.NativeAgyTokenPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		stagedID, _, err := oauth.DecodeAgyTokenFile(stagedRaw)
+		if err != nil || stagedID.Key != b.Key {
+			t.Fatalf("staged token = (%+v, %v), want %q", stagedID, err, b.Key)
+		}
+
+		sig, ok, err := ReadLatestSwitchSignal(paths)
+		if err != nil || !ok || sig.ToKey != b.Key || !strings.Contains(sig.Reason, "auth expired") {
+			t.Fatalf("latest signal = (%+v, %v, %v)", sig, ok, err)
+		}
+	})
+
+	t.Run("detects quota exhaustion directly from TerminationReason when Error is empty", func(t *testing.T) {
+		paths, st := setupIsolatedHookEnv(t)
+		a := makeHookAccount("alice@example.com", 0.50, "tok-a", "ref-a", now.Add(time.Hour))
+		b := makeHookAccount("bob@example.com", 0.85, "tok-b", "ref-b", now.Add(time.Hour))
+		writeNativeToken(t, paths, a)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = a.Key
+			s.Accounts[a.Key] = a
+			s.Accounts[b.Key] = b
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		stdin, _ := json.Marshal(HookInput{
+			ConversationID:    "conv-term-quota",
+			ModelName:         "gemini-2.5-pro",
+			TerminationReason: "RESOURCE_EXHAUSTED",
+		})
+		if _, err := h.HandleStop(ctx, stdin); err != nil {
+			t.Fatalf("HandleStop() error = %v", err)
+		}
+
+		stAfter, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stAfter.ActiveKey != b.Key || stAfter.Accounts[a.Key].Health.Status != domain.HealthCooldown {
+			t.Fatalf("unexpected state after TerminationReason quota stop: active=%q alice=%+v", stAfter.ActiveKey, stAfter.Accounts[a.Key].Health)
+		}
+	})
+
+	t.Run("detects HTTP 401 in transcript JSONL message field on AUTH_ERROR", func(t *testing.T) {
+		paths, st := setupIsolatedHookEnv(t)
+		a := makeHookAccount("alice@example.com", 0.50, "tok-a", "ref-a", now.Add(time.Hour))
+		b := makeHookAccount("bob@example.com", 0.85, "tok-b", "ref-b", now.Add(time.Hour))
+		writeNativeToken(t, paths, a)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = a.Key
+			s.Accounts[a.Key] = a
+			s.Accounts[b.Key] = b
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		transcriptPath := filepath.Join(t.TempDir(), "transcript.jsonl")
+		if err := os.WriteFile(transcriptPath, []byte(`{"type":"ERROR","status":"ERROR","message":"HTTP 401 Unauthorized: token expired"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		stdin, _ := json.Marshal(HookInput{
+			ConversationID:    "conv-transcript-auth",
+			TranscriptPath:    transcriptPath,
+			ModelName:         "gemini-2.5-pro",
+			TerminationReason: "AUTH_ERROR",
+		})
+		if _, err := h.HandleStop(ctx, stdin); err != nil {
+			t.Fatalf("HandleStop() error = %v", err)
+		}
+
+		stAfter, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stAfter.ActiveKey != b.Key || stAfter.Accounts[a.Key].Health.Status != domain.HealthNeedsReauth {
+			t.Fatalf("unexpected state after transcript auth stop: active=%q alice=%+v", stAfter.ActiveKey, stAfter.Accounts[a.Key].Health)
+		}
+	})
+}

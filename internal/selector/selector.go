@@ -407,12 +407,37 @@ var (
 		"spend-cap",
 		"prepaid-balance",
 		"insufficient_g1_credits",
+		"quota limit",
+		"usage limit",
+		"token limit",
+		"out of credits",
+		"credits exhausted",
+		"insufficient credits",
+		"five-hour",
+		"five hour",
+		"5h limit",
+		"model quota",
 	}
 	http429Pattern     = regexp.MustCompile(`(?:^|[^0-9a-zA-Z_-])429(?:[^0-9a-zA-Z_-]|$)`)
 	goDurationPattern  = regexp.MustCompile(`(?i)(?:resets?\s+(?:in|after)|retry[-_\s]*(?:after|in|delay)|try\s+again\s+in|available\s+in)"?\s*[:=]?\s*"?((?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h)\s*)+)(?:[^a-zA-Z]|$)`)
 	retryAfterSecRegex = regexp.MustCompile(`(?i)retry[-_\s]*after"?\s*[:=]\s*"?(\d+)"?(?:\s|$|[,;}])`)
 	humanDurationRegex = regexp.MustCompile(`(?i)(?:resets?\s+(?:in|after)|retry[-_\s]*(?:after|in)|try\s+again\s+in|available\s+in)\s+((?:\d+\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?)(?:[\s,]+(?:and\s+)?)?)+)`)
 	humanUnitPairRegex = regexp.MustCompile(`(?i)(\d+)\s*(days?|hours?|hrs?|minutes?|mins?|seconds?|secs?)`)
+	authExpiredSubstrings = []string{
+		"unauthenticated",
+		"invalid_grant",
+		"token has been expired or revoked",
+		"token expired",
+		"expired token",
+		"invalid authentication credentials",
+		"oauth2: cannot fetch token",
+		"you are not logged into antigravity",
+		"authentication failed",
+		"invalid_token",
+		"re-authenticate",
+		"reauthenticate",
+	}
+	http401Pattern = regexp.MustCompile(`(?i)(?:\b(?:http|status|code|error)\s*[:=]?\s*401\b|\b401\s+unauthorized\b)`)
 )
 
 // IsQuotaExhaustedError classifies error text from agy/CloudCode as quota exhaustion
@@ -440,6 +465,23 @@ func IsQuotaExhaustedError(text string) (bool, *time.Duration) {
 		return true, &d
 	}
 	return true, nil
+}
+
+// IsAuthExpiredError classifies error text from agy/CloudCode as OAuth token expiration or revocation.
+func IsAuthExpiredError(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	if http401Pattern.MatchString(lower) {
+		return true
+	}
+	for _, sub := range authExpiredSubstrings {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return false
 }
 
 func extractRetryDuration(text string) time.Duration {
@@ -510,6 +552,23 @@ func MarkAccountCooldown(acc *domain.Account, resetAt *time.Time, reason string,
 		Reason:        strings.TrimSpace(reason),
 		CooldownUntil: &until,
 		UpdatedAt:     now,
+	}
+}
+
+// MarkAccountNeedsReauth transitions acc to HealthNeedsReauth and clears any active cooldown deadline.
+func MarkAccountNeedsReauth(acc *domain.Account, reason string, now time.Time) {
+	if acc == nil {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	acc.Health = domain.AccountHealth{
+		Status:    domain.HealthNeedsReauth,
+		Reason:    strings.TrimSpace(reason),
+		UpdatedAt: now,
 	}
 }
 

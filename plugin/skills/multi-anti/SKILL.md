@@ -56,13 +56,15 @@ boilerplate paragraphs.
    duration, remaining pool percentage with active reset countdown, and
    available standby count.
 2. On `Stop` with a quota exhaustion error (`429`, `RESOURCE_EXHAUSTED`, spend
-   cap, or window limit), the hook resolves subagent `conversationId`s to the
-   root conversation, marks the current account in cooldown, stages the next
-   ready account, and writes a per-run switch signal (`run-<id>.json`) so
-   `multi-anti run` (interactive auto-relaunch enabled by default) cleanly
-   restarts `agy` with `--conversation <id> -i continue` to resume work. Cached
-   quota displays (`statusline`, `accounts`, `quota`) and selection automatically
-   restore windows whose scheduled `reset_at` has passed to `100%`.
+   cap, credits, token, or window limit) or an expired/revoked OAuth token
+   error (`401`, `UNAUTHENTICATED`, `invalid_grant`), the hook resolves subagent
+   `conversationId`s to the root conversation, marks the current account in
+   `cooldown` or `needs_reauth`, stages the next ready account, and writes a
+   per-run switch signal (`run-<id>.json`) so `multi-anti run` (interactive
+   auto-relaunch enabled by default) cleanly restarts `agy` with
+   `--conversation <id> -i continue` to resume work. Cached quota displays
+   (`statusline`, `accounts`, `quota`) and selection automatically restore
+   windows whose scheduled `reset_at` has passed to `100%`.
 3. Even when `MULTI_ANTI_OAUTH_CLIENT_ID` is unset, `multi-anti run`, `switch`,
    `next`, and `hook stop` stage any account that has a `refresh_token`. `agy`
    refreshes the token on launch, and `multi-anti` writes the refreshed token

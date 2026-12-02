@@ -614,6 +614,12 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Fprintln(os.Stdout, "headless success on "+acct)
+	case "headless_auth_expired":
+		if acct == "acct1@example.com" {
+			fmt.Fprintln(os.Stderr, "UNAUTHENTICATED: Token has been expired or revoked")
+			os.Exit(1)
+		}
+		fmt.Fprintln(os.Stdout, "headless auth switch success on "+acct)
 	case "headless_signal_chain":
 		switch acct {
 		case "acct1@example.com":
@@ -771,6 +777,49 @@ func main() {
 		a1 := stAfter.Accounts[acct1.Key]
 		if a1.Health.Status != domain.HealthCooldown || a1.Health.CooldownUntil == nil || !a1.Health.CooldownUntil.Equal(now.Add(60*time.Second)) {
 			t.Fatalf("acct1 health = %+v, want cooldown +60s", a1.Health)
+		}
+	})
+
+	t.Run("headless -p switches on auth/token expiry and marks needs_reauth", func(t *testing.T) {
+		_, _, st := setupLauncherEnv(t)
+		acct1 := makeLauncherAccount("acct1@example.com", 0.90, "tok-1", "ref-1", now.Add(time.Hour))
+		acct2 := makeLauncherAccount("acct2@example.com", 0.70, "tok-2", "ref-2", now.Add(time.Hour))
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.Accounts[acct1.Key] = acct1
+			s.Accounts[acct2.Key] = acct2
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		res, err := Run(ctx, st, nil, nil, nil, RunOptions{
+			Binary:      fakeBin,
+			Args:        []string{"-p", "explain this diff"},
+			NoRefresh:   true,
+			MaxSwitches: 2,
+			Stdout:      &stdout,
+			Stderr:      &stderr,
+			ExtraEnv:    []string{"FAKE_AGY_MODE=headless_auth_expired"},
+			Now:         func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if res.ExitCode != 0 || res.LastAccount != acct2.Key || len(res.Switches) != 1 || res.Switches[0].Reason != "headless auth/token expired" {
+			t.Fatalf("unexpected RunResult: %+v", res)
+		}
+		if !strings.Contains(stdout.String(), "headless auth switch success on acct2@example.com") {
+			t.Fatalf("stdout missing success output: %q", stdout.String())
+		}
+
+		stAfter, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a1 := stAfter.Accounts[acct1.Key]
+		if a1.Health.Status != domain.HealthNeedsReauth || a1.Health.CooldownUntil != nil {
+			t.Fatalf("acct1 health = %+v, want HealthNeedsReauth", a1.Health)
 		}
 	})
 

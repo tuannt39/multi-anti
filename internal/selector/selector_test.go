@@ -636,3 +636,57 @@ func TestArgonAndCarbonModelsSelectPoolGemini(t *testing.T) {
 		}
 	}
 }
+
+func TestIsAuthExpiredErrorAndMarkNeedsReauth(t *testing.T) {
+	t.Parallel()
+
+	authCases := []struct {
+		name string
+		text string
+		want bool
+	}{
+		{name: "HTTP 401", text: "HTTP 401: invalid credentials", want: true},
+		{name: "401 Unauthorized", text: "401 Unauthorized", want: true},
+		{name: "UNAUTHENTICATED", text: "rpc error: code = Unauthenticated desc = invalid token", want: true},
+		{name: "invalid_grant", text: "oauth2: cannot fetch token: 400 Bad Request (invalid_grant)", want: true},
+		{name: "expired or revoked", text: "Token has been expired or revoked.", want: true},
+		{name: "not logged into agy", text: "You are not logged into Antigravity.", want: true},
+		{name: "line 401 false positive", text: "syntax error on line 401", want: false},
+		{name: "port 4010 false positive", text: "dial tcp 127.0.0.1:4010: connection refused", want: false},
+		{name: "ordinary compile error", text: "compile failed", want: false},
+	}
+	for _, tc := range authCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := IsAuthExpiredError(tc.text); got != tc.want {
+				t.Fatalf("IsAuthExpiredError(%q) = %v, want %v", tc.text, got, tc.want)
+			}
+		})
+	}
+
+	for _, qText := range []string{
+		"Account is out of credits",
+		"Model token limit reached",
+		"Five-hour quota exhausted",
+	} {
+		if ok, _ := IsQuotaExhaustedError(qText); !ok {
+			t.Fatalf("IsQuotaExhaustedError(%q) = false, want true", qText)
+		}
+	}
+
+	now := time.Date(2026, 12, 2, 8, 45, 0, 0, time.UTC)
+	until := now.Add(time.Hour)
+	acc := domain.Account{
+		Key: "alice@example.com",
+		Health: domain.AccountHealth{
+			Status:        domain.HealthCooldown,
+			Reason:        "old cooldown",
+			CooldownUntil: &until,
+			UpdatedAt:     now.Add(-time.Minute),
+		},
+	}
+	MarkAccountNeedsReauth(&acc, "token expired", now)
+	if acc.Health.Status != domain.HealthNeedsReauth || acc.Health.CooldownUntil != nil || acc.Health.Reason != "token expired" || !acc.Health.UpdatedAt.Equal(now) {
+		t.Fatalf("unexpected Health after MarkAccountNeedsReauth: %+v", acc.Health)
+	}
+}
