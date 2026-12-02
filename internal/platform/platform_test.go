@@ -241,12 +241,13 @@ func TestWithFileLock(t *testing.T) {
 	t.Run("WithTryFileLock returns ErrLockBusy immediately when contended", func(t *testing.T) {
 		t.Parallel()
 
+		tryLockPath := filepath.Join(t.TempDir(), "locks", "try.lock")
 		held := make(chan struct{})
 		release := make(chan struct{})
 		done := make(chan error, 1)
 
 		go func() {
-			done <- WithFileLock(context.Background(), lockPath, false, func() error {
+			done <- WithFileLock(context.Background(), tryLockPath, false, func() error {
 				close(held)
 				<-release
 				return nil
@@ -255,7 +256,7 @@ func TestWithFileLock(t *testing.T) {
 
 		<-held
 		entered := false
-		err := WithTryFileLock(context.Background(), lockPath, false, func() error {
+		err := WithTryFileLock(context.Background(), tryLockPath, false, func() error {
 			entered = true
 			return nil
 		})
@@ -272,7 +273,7 @@ func TestWithFileLock(t *testing.T) {
 		}
 
 		ranAfterRelease := false
-		if err := WithTryFileLock(context.Background(), lockPath, false, func() error {
+		if err := WithTryFileLock(context.Background(), tryLockPath, false, func() error {
 			ranAfterRelease = true
 			return nil
 		}); err != nil {
