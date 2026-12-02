@@ -9,6 +9,9 @@ import (
 	"strings"
 )
 
+// ErrLockBusy is returned by WithTryFileLock when the requested file lock is already held.
+var ErrLockBusy = errors.New("file lock busy")
+
 // WriteFileAtomic writes data to path via a same-directory temp file, fsync, and atomic replace.
 // When secret is true, the file is restricted to owner-only permissions (0600 on Unix, owner DACL on Windows).
 func WriteFileAtomic(path string, data []byte, secret bool) error {
@@ -16,12 +19,16 @@ func WriteFileAtomic(path string, data []byte, secret bool) error {
 }
 
 // WriteFileAtomicNoSync writes data to path via a same-directory temp file and atomic replace without fsync/dirsync.
+// On Windows, NoSync writes skip per-file SetNamedSecurityInfoW calls and rely on the parent directory's inherited
+// owner-only DACL configured by EnsurePrivateDir.
 // Use this for high-frequency, non-critical updates where latency bounds matter more than immediate power-loss durability.
 func WriteFileAtomicNoSync(path string, data []byte, secret bool) error {
 	return writeFileAtomic(context.Background(), path, data, secret, false)
 }
 
 // WriteFileAtomicNoSyncContext writes data to path via a same-directory temp file and atomic replace without fsync/dirsync, honoring ctx.
+// On Windows, NoSync writes skip per-file SetNamedSecurityInfoW calls and rely on the parent directory's inherited
+// owner-only DACL configured by EnsurePrivateDir.
 func WriteFileAtomicNoSyncContext(ctx context.Context, path string, data []byte, secret bool) error {
 	return writeFileAtomic(ctx, path, data, secret, false)
 }
@@ -94,7 +101,7 @@ func writeFileAtomic(ctx context.Context, path string, data []byte, secret, sync
 		return err
 	}
 
-	if err := applyFilePermissions(tmpPath, secret); err != nil {
+	if err := applyFilePermissions(tmpPath, secret, syncDisk); err != nil {
 		return fmt.Errorf("apply permissions on %q: %w", tmpPath, err)
 	}
 	if err := replaceFile(ctx, tmpPath, path, syncDisk); err != nil {
@@ -107,6 +114,16 @@ func writeFileAtomic(ctx context.Context, path string, data []byte, secret, sync
 // WithFileLock acquires an advisory file lock on lockPath (shared or exclusive),
 // polling until ctx is cancelled, then runs fn with the lock held.
 func WithFileLock(ctx context.Context, lockPath string, shared bool, fn func() error) error {
+	return withFileLock(ctx, lockPath, shared, false, fn)
+}
+
+// WithTryFileLock attempts once to acquire an advisory file lock on lockPath (shared or exclusive),
+// returning ErrLockBusy immediately if contended, or running fn with the lock held.
+func WithTryFileLock(ctx context.Context, lockPath string, shared bool, fn func() error) error {
+	return withFileLock(ctx, lockPath, shared, true, fn)
+}
+
+func withFileLock(ctx context.Context, lockPath string, shared, tryOnly bool, fn func() error) error {
 	if strings.TrimSpace(lockPath) == "" {
 		return errors.New("with file lock: empty lock path")
 	}
@@ -127,7 +144,7 @@ func WithFileLock(ctx context.Context, lockPath string, shared bool, fn func() e
 	}
 	defer f.Close()
 
-	if err := acquireFileLock(ctx, f, shared); err != nil {
+	if err := acquireFileLock(ctx, f, shared, tryOnly); err != nil {
 		return fmt.Errorf("acquire lock %q: %w", lockPath, err)
 	}
 	defer func() {

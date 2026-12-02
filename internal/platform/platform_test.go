@@ -237,6 +237,51 @@ func TestWithFileLock(t *testing.T) {
 			t.Fatalf("lock holder error = %v", holderErr)
 		}
 	})
+
+	t.Run("WithTryFileLock returns ErrLockBusy immediately when contended", func(t *testing.T) {
+		t.Parallel()
+
+		held := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan error, 1)
+
+		go func() {
+			done <- WithFileLock(context.Background(), lockPath, false, func() error {
+				close(held)
+				<-release
+				return nil
+			})
+		}()
+
+		<-held
+		entered := false
+		err := WithTryFileLock(context.Background(), lockPath, false, func() error {
+			entered = true
+			return nil
+		})
+		close(release)
+
+		if !errors.Is(err, ErrLockBusy) {
+			t.Fatalf("contended WithTryFileLock err = %v, want ErrLockBusy", err)
+		}
+		if entered {
+			t.Fatalf("callback ran despite contended try lock")
+		}
+		if holderErr := <-done; holderErr != nil {
+			t.Fatalf("lock holder error = %v", holderErr)
+		}
+
+		ranAfterRelease := false
+		if err := WithTryFileLock(context.Background(), lockPath, false, func() error {
+			ranAfterRelease = true
+			return nil
+		}); err != nil {
+			t.Fatalf("uncontended WithTryFileLock error = %v", err)
+		}
+		if !ranAfterRelease {
+			t.Fatalf("callback did not run after lock release")
+		}
+	})
 }
 
 func TestProjectDirAndFile(t *testing.T) {

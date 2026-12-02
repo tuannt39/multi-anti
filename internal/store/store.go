@@ -44,6 +44,7 @@ func (s *FileStore) Paths() platform.Paths {
 }
 
 type noSyncContextKey struct{}
+type tryLockContextKey struct{}
 
 // WithNoSync returns a context that instructs FileStore.Update to commit state.json
 // via atomic rename without fsync/dirsync so latency-bounded hooks avoid disk flush stalls.
@@ -59,6 +60,23 @@ func isNoSyncContext(ctx context.Context) bool {
 		return false
 	}
 	v, _ := ctx.Value(noSyncContextKey{}).(bool)
+	return v
+}
+
+// WithTryLock returns a context that instructs FileStore.Update to attempt acquiring
+// the state lock once without blocking, failing immediately with platform.ErrLockBusy if contended.
+func WithTryLock(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, tryLockContextKey{}, true)
+}
+
+func isTryLockContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(tryLockContextKey{}).(bool)
 	return v
 }
 
@@ -80,8 +98,12 @@ func (s *FileStore) Update(ctx context.Context, fn func(*domain.StoreState) erro
 		return domain.StoreState{}, errors.New("store update: nil callback")
 	}
 
+	lockFn := platform.WithFileLock
+	if isTryLockContext(ctx) {
+		lockFn = platform.WithTryFileLock
+	}
 	var updated domain.StoreState
-	err := platform.WithFileLock(ctx, s.paths.StateLockFile(), false, func() error {
+	err := lockFn(ctx, s.paths.StateLockFile(), false, func() error {
 		state, readErr := s.readStateLocked(ctx)
 		if readErr != nil {
 			return readErr

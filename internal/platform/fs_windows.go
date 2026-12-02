@@ -62,8 +62,8 @@ func EnsurePrivateDir(path string) error {
 	return setOwnerOnlyACL(path, true)
 }
 
-func applyFilePermissions(path string, secret bool) error {
-	if !secret {
+func applyFilePermissions(path string, secret, syncDisk bool) error {
+	if !secret || !syncDisk {
 		return nil
 	}
 	return setOwnerOnlyACL(path, false)
@@ -136,7 +136,7 @@ func setOwnerOnlyACL(path string, isDir bool) error {
 	return nil
 }
 
-func acquireFileLock(ctx context.Context, f *os.File, shared bool) error {
+func acquireFileLock(ctx context.Context, f *os.File, shared, tryOnly bool) error {
 	flags := uintptr(lockfileFailImmediately)
 	if !shared {
 		flags |= lockfileExclusiveLock
@@ -161,6 +161,9 @@ func acquireFileLock(ctx context.Context, f *os.File, shared bool) error {
 		}
 		if !errors.Is(callErr, errLockViolation) {
 			return callErr
+		}
+		if tryOnly {
+			return ErrLockBusy
 		}
 
 		timer := time.NewTimer(lockPollInterval)

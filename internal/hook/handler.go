@@ -28,7 +28,8 @@ import (
 
 const (
 	transcriptTailBytes       = 16 * 1024
-	statusLineStoreBudget     = 300 * time.Millisecond
+	statusLineStoreBudget     = 150 * time.Millisecond
+	sessionStartStoreBudget   = 300 * time.Millisecond
 	sessionStartRefreshBudget = 4 * time.Second
 	sessionStartFreshWindow   = 15 * time.Second
 	stopHookDedupWindow       = 15 * time.Second
@@ -139,7 +140,11 @@ func (h *Handler) currentTime() time.Time {
 }
 
 func statusLineStoreContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(store.WithNoSync(ctx), statusLineStoreBudget)
+	return context.WithTimeout(store.WithTryLock(store.WithNoSync(ctx)), statusLineStoreBudget)
+}
+
+func sessionStartStoreContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(store.WithNoSync(ctx), sessionStartStoreBudget)
 }
 
 // HandleSessionStart returns user-facing status markdown for the active account without bloating model context.
@@ -151,7 +156,7 @@ func (h *Handler) HandleSessionStart(ctx context.Context, stdin []byte) ([]byte,
 		return marshalJSONLine(SessionStartOutput{})
 	}
 	now := h.currentTime()
-	syncCtx, syncCancel := statusLineStoreContext(ctx)
+	syncCtx, syncCancel := sessionStartStoreContext(ctx)
 	if isFileAuthSyncActive() {
 		_, _, _ = quota.UpsertTokenFromFile(syncCtx, h.store, h.store.Paths().NativeAgyTokenPath(), quota.TokenSyncOptions{
 			SetActive:  true,
@@ -163,7 +168,7 @@ func (h *Handler) HandleSessionStart(ctx context.Context, stdin []byte) ([]byte,
 	}
 	syncCancel()
 
-	loadCtx, loadCancel := statusLineStoreContext(ctx)
+	loadCtx, loadCancel := sessionStartStoreContext(ctx)
 	state, err := h.store.Load(loadCtx)
 	loadCancel()
 	if err != nil || len(state.Accounts) == 0 {
@@ -174,7 +179,7 @@ func (h *Handler) HandleSessionStart(ctx context.Context, stdin []byte) ([]byte,
 		refreshCtx, refreshCancel := context.WithTimeout(store.WithNoSync(ctx), sessionStartRefreshBudget)
 		_, _ = quota.RefreshAndFetchAll(refreshCtx, h.store, h.oauth, h.fetcher, nil, quota.FetchOptions{Now: now})
 		refreshCancel()
-		reloadCtx, reloadCancel := statusLineStoreContext(ctx)
+		reloadCtx, reloadCancel := sessionStartStoreContext(ctx)
 		if refreshedState, reloadErr := h.store.Load(reloadCtx); reloadErr == nil && len(refreshedState.Accounts) > 0 {
 			state = refreshedState
 		}
@@ -187,7 +192,7 @@ func (h *Handler) HandleSessionStart(ctx context.Context, stdin []byte) ([]byte,
 		needLastUsed := acc.LastUsedAt == nil || !acc.LastUsedAt.Equal(now)
 		nativeMatch := os.Getenv("MULTI_ANTI_ISOLATED") != "1" && readNativeTokenKey(paths) == activeKey && state.ActiveKey != activeKey
 		if needLastUsed || nativeMatch {
-			updCtx, updCancel := statusLineStoreContext(ctx)
+			updCtx, updCancel := sessionStartStoreContext(ctx)
 			if updated, updErr := h.store.Update(updCtx, func(s *domain.StoreState) error {
 				cur, exists := s.Accounts[activeKey]
 				if !exists {

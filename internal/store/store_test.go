@@ -419,6 +419,40 @@ func TestUpdateWithNoSyncPersistsAtomically(t *testing.T) {
 	}
 }
 
+func TestUpdateWithTryLockFailsImmediatelyWhenContended(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	held := make(chan struct{})
+	release := make(chan struct{})
+	holderErr := make(chan error, 1)
+	go func() {
+		holderErr <- platform.WithFileLock(ctx, s.Paths().StateLockFile(), false, func() error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+
+	<-held
+	entered := false
+	_, err := s.Update(WithTryLock(ctx), func(st *domain.StoreState) error {
+		entered = true
+		return nil
+	})
+	close(release)
+
+	if hErr := <-holderErr; hErr != nil {
+		t.Fatalf("lock holder error = %v", hErr)
+	}
+	if !errors.Is(err, platform.ErrLockBusy) {
+		t.Fatalf("contended Update(WithTryLock) err = %v, want platform.ErrLockBusy", err)
+	}
+	if entered {
+		t.Fatalf("callback ran despite contended try lock")
+	}
+}
+
 func TestConcurrentLoadAndUpdate(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

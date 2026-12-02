@@ -25,7 +25,7 @@ func EnsurePrivateDir(path string) error {
 	return os.Chmod(path, 0o700)
 }
 
-func applyFilePermissions(path string, secret bool) error {
+func applyFilePermissions(path string, secret, _ bool) error {
 	mode := os.FileMode(0o644)
 	if secret {
 		mode = 0o600
@@ -33,7 +33,7 @@ func applyFilePermissions(path string, secret bool) error {
 	return os.Chmod(path, mode)
 }
 
-func acquireFileLock(ctx context.Context, f *os.File, shared bool) error {
+func acquireFileLock(ctx context.Context, f *os.File, shared, tryOnly bool) error {
 	how := syscall.LOCK_EX | syscall.LOCK_NB
 	if shared {
 		how = syscall.LOCK_SH | syscall.LOCK_NB
@@ -52,6 +52,9 @@ func acquireFileLock(ctx context.Context, f *os.File, shared bool) error {
 		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) {
 			return err
+		}
+		if tryOnly {
+			return ErrLockBusy
 		}
 
 		timer := time.NewTimer(lockPollInterval)

@@ -1647,6 +1647,14 @@ func TestHandleStatusLineUnderContendedStateLock(t *testing.T) {
 	if !strings.Contains(out, "42%(1h)/-") {
 		t.Fatalf("expected live incoming quota 42%%(1h)/- in statusline output, got:\n%s", out)
 	}
+
+	stAfter, loadErr := st.Load(ctx)
+	if loadErr != nil {
+		t.Fatalf("st.Load() after contended statusline error = %v", loadErr)
+	}
+	if got := stAfter.Accounts[a.Key].Quota.Buckets[0].RemainingFraction; got != 0.80 {
+		t.Fatalf("on-disk quota = %v, want 0.80 when state lock was contended", got)
+	}
 }
 
 func TestHandleStatusLineIgnoresStaleHigherQuotaInSameResetWindow(t *testing.T) {
