@@ -480,6 +480,7 @@ func renderAccountsTable(w io.Writer, state domain.StoreState, native nativeToke
 	keys := sortedAccountKeys(state.Accounts)
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "ACT\tACCOUNT\tTIER\tHEALTH\tPRIO\tGEMINI 5h/wk\tCLAUDE/GPT 5h/wk\tLAST USED")
+	staleCount := 0
 	for _, k := range keys {
 		acc := state.Accounts[k]
 		act := ""
@@ -493,8 +494,15 @@ func renderAccountsTable(w io.Writer, state domain.StoreState, native nativeToke
 		cpCell := hook.FormatDualWindowCell(acc.Quota, domain.Pool3P, now)
 		lastUsed := formatTimeRelative(acc.LastUsedAt, now)
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", act, label, tier, health, acc.Priority, gemCell, cpCell, lastUsed)
+		if acc.Quota != nil && strings.TrimSpace(acc.Quota.FetchError) != "" {
+			staleCount++
+		}
 	}
 	_ = tw.Flush()
+
+	if staleCount > 0 {
+		fmt.Fprintf(w, "\nNote: cached tier/quota may be stale for %d account(s) (run 'multi-anti quota' to refresh)\n", staleCount)
+	}
 
 	if native.Present {
 		if _, managed := state.Accounts[native.Key]; !managed {

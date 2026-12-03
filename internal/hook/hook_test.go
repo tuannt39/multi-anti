@@ -2141,3 +2141,89 @@ func TestHandleStopAuthExpiredAndBroaderDetection(t *testing.T) {
 		}
 	})
 }
+
+func TestHandleStatusLineSyncsPlanTier(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 3, 15, 0, 0, 0, time.UTC)
+
+	t.Run("updates existing account Tier on plan_tier downgrade with buckets", func(t *testing.T) {
+		paths, st := setupIsolatedHookEnv(t)
+		a := makeHookAccount("alice@example.com", 0.80, "tok-a", "ref-a", now.Add(time.Hour))
+		writeNativeToken(t, paths, a)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = a.Key
+			s.Accounts[a.Key] = a
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		if _, err := h.HandleStatusLine(ctx, []byte(`{"email":"alice@example.com","plan_tier":"free-tier","quota":{"gemini-5h":{"remaining_fraction":0.80}}}`)); err != nil {
+			t.Fatalf("HandleStatusLine() error = %v", err)
+		}
+
+		after, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := after.Accounts[a.Key].Quota
+		if q == nil || q.Tier != domain.TierFree {
+			t.Fatalf("Quota.Tier = %v, want %v", q, domain.TierFree)
+		}
+		if q.EndpointHost != "cloudcode-pa.googleapis.com" || q.ProjectID != "proj-alice@example.com" || len(q.Credits) != 1 {
+			t.Fatalf("metadata clobbered after tier update: %+v", q)
+		}
+	})
+
+	t.Run("updates existing account Tier on plan_tier-only payload and skips redundant writes", func(t *testing.T) {
+		paths, st := setupIsolatedHookEnv(t)
+		a := makeHookAccount("alice@example.com", 0.80, "tok-a", "ref-a", now.Add(time.Hour))
+		writeNativeToken(t, paths, a)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = a.Key
+			s.Accounts[a.Key] = a
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		if _, err := h.HandleStatusLine(ctx, []byte(`{"email":"alice@example.com","plan_tier":"free-tier"}`)); err != nil {
+			t.Fatalf("HandleStatusLine(plan_tier-only) error = %v", err)
+		}
+
+		after, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := after.Accounts[a.Key].Quota
+		if q == nil || q.Tier != domain.TierFree {
+			t.Fatalf("Quota.Tier = %v, want %v", q, domain.TierFree)
+		}
+		if q.EndpointHost != "cloudcode-pa.googleapis.com" || q.ProjectID != "proj-alice@example.com" || len(q.Credits) != 1 {
+			t.Fatalf("metadata clobbered after plan_tier-only update: %+v", q)
+		}
+
+		genAfterDowngrade := after.Generation
+		for _, payload := range []string{
+			`{"email":"alice@example.com","plan_tier":"free-tier"}`,
+			`{"email":"alice@example.com","plan_tier":""}`,
+			`{"email":"alice@example.com","plan_tier":"unknown-xyz"}`,
+		} {
+			if _, err := h.HandleStatusLine(ctx, []byte(payload)); err != nil {
+				t.Fatalf("HandleStatusLine(%s) error = %v", payload, err)
+			}
+			cur, err := st.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cur.Generation != genAfterDowngrade {
+				t.Fatalf("payload %s unexpectedly bumped Generation %d -> %d", payload, genAfterDowngrade, cur.Generation)
+			}
+			if cur.Accounts[a.Key].Quota.Tier != domain.TierFree {
+				t.Fatalf("payload %s overwrote Tier to %v", payload, cur.Accounts[a.Key].Quota.Tier)
+			}
+		}
+	})
+}

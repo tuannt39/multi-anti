@@ -62,6 +62,7 @@ var ErrMissingAuthCode = errors.New("missing authorization code")
 type Config struct {
 	ClientID         string
 	ClientSecret     string
+	AgyBinary        string
 	Scopes           []string
 	AuthEndpoint     string
 	TokenEndpoint    string
@@ -258,6 +259,10 @@ func (c *GoogleOAuthClient) Refresh(ctx context.Context, creds domain.AccountCre
 
 	clientID := firstNonEmpty(creds.ClientID, c.cfg.ClientID)
 	if strings.TrimSpace(clientID) == "" {
+		if strings.TrimSpace(c.cfg.AgyBinary) != "" &&
+			(strings.TrimSpace(creds.AccessToken) == "" || creds.Expiry.IsZero() || !creds.Expiry.After(now)) {
+			return c.refreshViaAgy(ctx, creds, now)
+		}
 		return creds, false, ErrMissingClientID
 	}
 	form := url.Values{

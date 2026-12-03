@@ -43,6 +43,23 @@ func TestResolvePaths(t *testing.T) {
 		if p.RefreshLockFile() != filepath.Join(dataHome, "refresh.lock") {
 			t.Fatalf("RefreshLockFile() = %q", p.RefreshLockFile())
 		}
+		lockA := p.AccountRefreshLockFile(domain.AccountKey("alice@example.com"))
+		lockB := p.AccountRefreshLockFile(domain.AccountKey("bob@example.com"))
+		if filepath.Dir(lockA) != filepath.Join(dataHome, "locks") {
+			t.Fatalf("AccountRefreshLockFile() dir = %q, want %q", filepath.Dir(lockA), filepath.Join(dataHome, "locks"))
+		}
+		if lockA == lockB {
+			t.Fatalf("AccountRefreshLockFile collided between distinct accounts: %q", lockA)
+		}
+		if p.AccountRefreshLockFile(domain.AccountKey("a:b")) == p.AccountRefreshLockFile(domain.AccountKey("a_b")) {
+			t.Fatalf("AccountRefreshLockFile collided between distinct sanitized keys")
+		}
+		if strings.Contains(filepath.Base(p.AccountRefreshLockFile(domain.AccountKey("id:12345"))), ":") {
+			t.Fatalf("AccountRefreshLockFile basename contains ':' invalid on Windows: %q", p.AccountRefreshLockFile(domain.AccountKey("id:12345")))
+		}
+		if got := p.AccountRefreshLockFile(""); got != p.RefreshLockFile() {
+			t.Fatalf("AccountRefreshLockFile(\"\") = %q, want %q", got, p.RefreshLockFile())
+		}
 		if p.SignalsDir() != filepath.Join(dataHome, "signals") {
 			t.Fatalf("SignalsDir() = %q", p.SignalsDir())
 		}

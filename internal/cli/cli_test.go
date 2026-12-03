@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -198,6 +199,54 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println(` + "`" + `{"findings":[]}` + "`" + `)
+		return
+	}
+	if len(args) == 1 && args[0] == "models" && os.Getenv("FAKE_AGY_REFRESH_MODE") != "" {
+		if os.Getenv("SSH_TTY") != "multi-anti" {
+			fmt.Fprintln(os.Stderr, "SSH_TTY not set to multi-anti")
+			os.Exit(2)
+		}
+		homeDir := os.Getenv("HOME")
+		tokPath := filepath.Join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+		rawTok, err := os.ReadFile(tokPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "read token: %v\n", err)
+			os.Exit(3)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(rawTok, &doc); err != nil {
+			fmt.Fprintf(os.Stderr, "parse token: %v\n", err)
+			os.Exit(4)
+		}
+		tokMap, _ := doc["token"].(map[string]any)
+		rt, _ := tokMap["refresh_token"].(string)
+		if tokMap == nil || strings.TrimSpace(rt) == "" {
+			fmt.Fprintln(os.Stderr, "missing refresh_token")
+			os.Exit(5)
+		}
+		if os.Getenv("FAKE_AGY_REFRESH_MODE") == "fail" {
+			fmt.Fprintln(os.Stderr, "Error: Please sign in to view available models.")
+			os.Exit(1)
+		}
+		newAT := os.Getenv("FAKE_AGY_REFRESH_AT")
+		if newAT == "" {
+			newAT = "ya29.fresh-" + strings.TrimSpace(rt)
+		}
+		newExp := os.Getenv("FAKE_AGY_REFRESH_EXPIRY")
+		if newExp == "" {
+			newExp = time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
+		}
+		tokMap["access_token"] = newAT
+		tokMap["expiry"] = newExp
+		doc["token"] = tokMap
+		out, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			os.Exit(6)
+		}
+		if err := os.WriteFile(tokPath, out, 0o600); err != nil {
+			os.Exit(7)
+		}
+		fmt.Println("gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)")
 		return
 	}
 	if loginMode := os.Getenv("FAKE_AGY_LOGIN_MODE"); loginMode != "" {
@@ -1527,7 +1576,7 @@ func TestQuotaStaleNoteAndDoctorOAuthClientCheck(t *testing.T) {
 	if code := Run(ctx, []string{"doctor"}, cfg); code != 0 {
 		t.Fatalf("doctor failed code=%d stderr=%s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "[INFO]") || !strings.Contains(stdout.String(), "oauth_client") || !strings.Contains(stdout.String(), "not configured; login uses agy fallback (set MULTI_ANTI_OAUTH_CLIENT_ID for offline quota refresh)") {
+	if !strings.Contains(stdout.String(), "[INFO]") || !strings.Contains(stdout.String(), "oauth_client") || !strings.Contains(stdout.String(), "not configured; login and token refresh use agy fallback (set MULTI_ANTI_OAUTH_CLIENT_ID for direct OAuth refresh)") {
 		t.Fatalf("expected oauth_client [INFO] check in doctor output:\n%s", stdout.String())
 	}
 
@@ -3054,5 +3103,278 @@ func TestHookSessionStartRefreshesAllAccounts(t *testing.T) {
 	}
 	if got := stAfter.Accounts[bob.Key].Quota.Buckets[0].RemainingFraction; got != 0.66 {
 		t.Fatalf("bob gemini-5h remaining = %v, want 0.66", got)
+	}
+}
+
+func TestQuotaRefreshesExpiredAccountViaAgyAndClearsStaleTier(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 3, 15, 0, 0, 0, time.UTC)
+	_, st := setupCLIEnv(t)
+	fakeAgy := buildFakeAgyBinary(t)
+
+	prevClientID := oauth.DefaultClientID
+	prevClientSecret := oauth.DefaultClientSecret
+	oauth.DefaultClientID = ""
+	oauth.DefaultClientSecret = ""
+	defer func() {
+		oauth.DefaultClientID = prevClientID
+		oauth.DefaultClientSecret = prevClientSecret
+	}()
+	t.Setenv("MULTI_ANTI_OAUTH_CLIENT_ID", "")
+	t.Setenv("MULTI_ANTI_OAUTH_CLIENT_SECRET", "")
+
+	idle := makeAccount("idle2001@example.com", 0.88, 1.0, "ya29.expired-idle", "1//rt-idle", now.Add(-24*time.Hour))
+	idle.Creds.ClientID = ""
+	idle.Quota.FetchError = oauth.ErrMissingClientID.Error()
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = idle.Key
+		s.Accounts[idle.Key] = idle
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const refreshedAT = "ya29.refreshed-via-fake-agy"
+	t.Setenv("FAKE_AGY_REFRESH_MODE", "ok")
+	t.Setenv("FAKE_AGY_REFRESH_AT", refreshedAT)
+	t.Setenv("FAKE_AGY_REFRESH_EXPIRY", now.Add(time.Hour).Format(time.RFC3339Nano))
+
+	fetcher := &stubFetcher{
+		fetchFn: func(_ context.Context, accessToken string, opts quota.FetchOptions) (domain.QuotaSnapshot, error) {
+			if accessToken != refreshedAT {
+				return domain.QuotaSnapshot{}, fmt.Errorf("expected refreshed token %q, got %q", refreshedAT, accessToken)
+			}
+			return domain.QuotaSnapshot{
+				FetchedAt:      opts.Now,
+				Source:         domain.QuotaSourceSummary,
+				Tier:           domain.TierFree,
+				RawCurrentTier: "free-tier",
+				RawPaidTier:    "free-tier",
+				Buckets: []domain.QuotaBucket{
+					{GroupID: "gemini-weekly", DisplayName: "Weekly Limit Remaining", Pool: domain.PoolGemini, Window: domain.WindowWeekly, RemainingFraction: 1.0},
+				},
+			}, nil
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	cfg := Config{
+		AgyBinary: fakeAgy,
+		Store:     st,
+		Fetcher:   fetcher,
+		Stdout:    &stdout,
+		Stderr:    &stderr,
+		Now:       func() time.Time { return now },
+	}
+
+	if code := Run(ctx, []string{"quota"}, cfg); code != 0 {
+		t.Fatalf("quota failed code=%d stderr=%s", code, stderr.String())
+	}
+	qOut := stdout.String()
+	if strings.Contains(qOut, "stale") {
+		t.Fatalf("quota output unexpectedly marked account stale:\n%s", qOut)
+	}
+	if !strings.Contains(qOut, "free") {
+		t.Fatalf("quota output missing downgraded tier 'free':\n%s", qOut)
+	}
+
+	after, err := st.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc := after.Accounts[idle.Key]
+	if acc.Quota == nil || acc.Quota.Tier != domain.TierFree || acc.Quota.FetchError != "" {
+		t.Fatalf("stored Quota = %+v, want TierFree and empty FetchError", acc.Quota)
+	}
+	if acc.Creds.AccessToken != refreshedAT {
+		t.Fatalf("stored AccessToken = %q, want %q", acc.Creds.AccessToken, refreshedAT)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"ls"}, cfg); code != 0 {
+		t.Fatalf("ls failed code=%d stderr=%s", code, stderr.String())
+	}
+	lsOut := stdout.String()
+	if !strings.Contains(lsOut, "free") {
+		t.Fatalf("ls output missing tier 'free':\n%s", lsOut)
+	}
+	if strings.Contains(lsOut, "stale") {
+		t.Fatalf("ls output unexpectedly included stale note after successful refresh:\n%s", lsOut)
+	}
+}
+
+func TestAccountsListShowsStaleNoteOnFetchError(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 3, 15, 0, 0, 0, time.UTC)
+	_, st := setupCLIEnv(t)
+
+	staleAcc := makeAccount("stale@example.com", 0.88, 1.0, "at-stale", "rt-stale", now.Add(-24*time.Hour))
+	staleAcc.Quota.FetchError = "agy token refresh failed: offline"
+	freshAcc := makeAccount("fresh@example.com", 0.99, 1.0, "at-fresh", "rt-fresh", now.Add(time.Hour))
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = freshAcc.Key
+		s.Accounts[staleAcc.Key] = staleAcc
+		s.Accounts[freshAcc.Key] = freshAcc
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	cfg := Config{
+		Store:   st,
+		OAuth:   &stubOAuth{},
+		Fetcher: &stubFetcher{},
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+		Now:     func() time.Time { return now },
+	}
+	if code := Run(ctx, []string{"ls"}, cfg); code != 0 {
+		t.Fatalf("ls failed code=%d stderr=%s", code, stderr.String())
+	}
+	out := stdout.String()
+	wantNote := "Note: cached tier/quota may be stale for 1 account(s) (run 'multi-anti quota' to refresh)"
+	if !strings.Contains(out, wantNote) {
+		t.Fatalf("ls output missing stale note %q:\n%s", wantNote, out)
+	}
+}
+
+func TestRunRefreshesAllExpiredAccountsBeforeSelecting(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 3, 15, 0, 0, 0, time.UTC)
+	_, st := setupCLIEnv(t)
+	fakeAgy := buildFakeAgyBinary(t)
+
+	prevClientID := oauth.DefaultClientID
+	prevClientSecret := oauth.DefaultClientSecret
+	oauth.DefaultClientID = ""
+	oauth.DefaultClientSecret = ""
+	defer func() {
+		oauth.DefaultClientID = prevClientID
+		oauth.DefaultClientSecret = prevClientSecret
+	}()
+	t.Setenv("MULTI_ANTI_OAUTH_CLIENT_ID", "")
+	t.Setenv("MULTI_ANTI_OAUTH_CLIENT_SECRET", "")
+
+	stalePro := makeAccount("stale-pro@example.com", 1.0, 1.0, "ya29.stale-pro", "1//rt-stale-pro", now.Add(-24*time.Hour))
+	stalePro.Creds.ClientID = ""
+	stalePro.Quota.FetchError = oauth.ErrMissingClientID.Error()
+
+	downgraded := makeAccount("downgraded@example.com", 0.88, 1.0, "ya29.downgraded", "1//rt-downgraded", now.Add(-24*time.Hour))
+	downgraded.Creds.ClientID = ""
+	downgraded.Quota.FetchError = oauth.ErrMissingClientID.Error()
+
+	healthyPro := makeAccount("healthy-pro@example.com", 0.70, 0.70, "ya29.healthy-pro", "1//rt-healthy", now.Add(time.Hour))
+	healthyPro.Creds.ClientID = ""
+
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = downgraded.Key
+		s.Accounts[stalePro.Key] = stalePro
+		s.Accounts[downgraded.Key] = downgraded
+		s.Accounts[healthyPro.Key] = healthyPro
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("FAKE_AGY_REFRESH_MODE", "ok")
+	t.Setenv("FAKE_AGY_REFRESH_AT", "")
+	t.Setenv("FAKE_AGY_REFRESH_EXPIRY", now.Add(time.Hour).Format(time.RFC3339Nano))
+
+	fetcher := &stubFetcher{
+		fetchFn: func(_ context.Context, accessToken string, opts quota.FetchOptions) (domain.QuotaSnapshot, error) {
+			switch accessToken {
+			case "ya29.fresh-1//rt-stale-pro":
+				return domain.QuotaSnapshot{
+					FetchedAt: opts.Now,
+					Source:    domain.QuotaSourceSummary,
+					Tier:      domain.TierPro,
+					Buckets: []domain.QuotaBucket{
+						{GroupID: "gemini-weekly", Pool: domain.PoolGemini, Window: domain.WindowWeekly, RemainingFraction: 0.48},
+						{GroupID: "3p-weekly", Pool: domain.Pool3P, Window: domain.WindowWeekly, RemainingFraction: 0.50},
+					},
+				}, nil
+			case "ya29.fresh-1//rt-downgraded":
+				return domain.QuotaSnapshot{
+					FetchedAt: opts.Now,
+					Source:    domain.QuotaSourceSummary,
+					Tier:      domain.TierFree,
+					Buckets: []domain.QuotaBucket{
+						{GroupID: "gemini-weekly", Pool: domain.PoolGemini, Window: domain.WindowWeekly, RemainingFraction: 1.00},
+					},
+				}, nil
+			case "ya29.healthy-pro":
+				return domain.QuotaSnapshot{
+					FetchedAt: opts.Now,
+					Source:    domain.QuotaSourceSummary,
+					Tier:      domain.TierPro,
+					Buckets: []domain.QuotaBucket{
+						{GroupID: "gemini-5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: 0.93},
+						{GroupID: "3p-5h", Pool: domain.Pool3P, Window: domain.Window5h, RemainingFraction: 1.00},
+					},
+				}, nil
+			default:
+				return domain.QuotaSnapshot{}, fmt.Errorf("unexpected fetch access token %q", accessToken)
+			}
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	cfg := Config{
+		AgyBinary: filepath.Join(t.TempDir(), "missing-default-agy"),
+		Store:     st,
+		Fetcher:   fetcher,
+		Stdout:    &stdout,
+		Stderr:    &stderr,
+		Now:       func() time.Time { return now },
+	}
+
+	if code := Run(ctx, []string{"run", "--agy-bin", fakeAgy, "--pool", "3p", "--", "-p", "ok"}, cfg); code != 0 {
+		t.Fatalf("run failed code=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "ok:healthy-pro@example.com") {
+		t.Fatalf("expected healthy-pro@example.com launched, got stdout=%q", stdout.String())
+	}
+
+	after, err := st.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.ActiveKey != healthyPro.Key {
+		t.Fatalf("ActiveKey = %q, want %q", after.ActiveKey, healthyPro.Key)
+	}
+
+	gotStale := after.Accounts[stalePro.Key]
+	if gotStale.Quota == nil || gotStale.Quota.Tier != domain.TierPro || gotStale.Quota.FetchError != "" {
+		t.Fatalf("stale-pro Quota = %+v, want TierPro and empty FetchError", gotStale.Quota)
+	}
+	if rem, _, ok := gotStale.Quota.PoolRemainingAt(domain.PoolGemini, now); !ok || rem != 0.48 {
+		t.Fatalf("stale-pro gemini remaining = (%v, %v), want 0.48", rem, ok)
+	}
+	if rem, _, ok := gotStale.Quota.PoolRemainingAt(domain.Pool3P, now); !ok || rem != 0.50 {
+		t.Fatalf("stale-pro 3p remaining = (%v, %v), want 0.50", rem, ok)
+	}
+
+	gotDown := after.Accounts[downgraded.Key]
+	if gotDown.Quota == nil || gotDown.Quota.Tier != domain.TierFree || gotDown.Quota.FetchError != "" {
+		t.Fatalf("downgraded Quota = %+v, want TierFree and empty FetchError", gotDown.Quota)
+	}
+	if rem, _, ok := gotDown.Quota.PoolRemainingAt(domain.PoolGemini, now); !ok || rem != 1.00 {
+		t.Fatalf("downgraded gemini remaining = (%v, %v), want 1.00", rem, ok)
+	}
+	if _, _, ok := gotDown.Quota.PoolRemainingAt(domain.Pool3P, now); ok {
+		t.Fatalf("downgraded should have no 3p pool after refresh: %+v", gotDown.Quota.Buckets)
+	}
+
+	gotHealthy := after.Accounts[healthyPro.Key]
+	if gotHealthy.Quota == nil || gotHealthy.Quota.Tier != domain.TierPro || gotHealthy.Quota.FetchError != "" {
+		t.Fatalf("healthy-pro Quota = %+v, want TierPro and empty FetchError", gotHealthy.Quota)
+	}
+	if rem, _, ok := gotHealthy.Quota.PoolRemainingAt(domain.PoolGemini, now); !ok || rem != 0.93 {
+		t.Fatalf("healthy-pro gemini remaining = (%v, %v), want 0.93", rem, ok)
+	}
+	if rem, _, ok := gotHealthy.Quota.PoolRemainingAt(domain.Pool3P, now); !ok || rem != 1.00 {
+		t.Fatalf("healthy-pro 3p remaining = (%v, %v), want 1.00", rem, ok)
 	}
 }

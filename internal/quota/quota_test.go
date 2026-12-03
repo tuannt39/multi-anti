@@ -1401,3 +1401,222 @@ func TestUpsertTokenFromFileAndClearActiveKeyIfLoggedOut(t *testing.T) {
 		}
 	})
 }
+
+func TestRefreshAndFetchAllPerAccountLockAndPartialTimeout(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 3, 15, 0, 0, 0, time.UTC)
+
+	t.Run("refreshes distinct expired accounts concurrently while serializing same account", func(t *testing.T) {
+		st := newQuotaTestStore(t)
+		_, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.Accounts["a@example.com"] = domain.Account{
+				Key:    "a@example.com",
+				Email:  "a@example.com",
+				Health: domain.AccountHealth{Status: domain.HealthReady, UpdatedAt: now},
+				Creds: domain.AccountCredentials{
+					AccessToken:  "old-a",
+					RefreshToken: "rt-a",
+					Expiry:       now.Add(-time.Hour),
+				},
+				AddedAt: now.Add(-time.Hour),
+			}
+			s.Accounts["b@example.com"] = domain.Account{
+				Key:    "b@example.com",
+				Email:  "b@example.com",
+				Health: domain.AccountHealth{Status: domain.HealthReady, UpdatedAt: now},
+				Creds: domain.AccountCredentials{
+					AccessToken:  "old-b",
+					RefreshToken: "rt-b",
+					Expiry:       now.Add(-time.Hour),
+				},
+				AddedAt: now.Add(-time.Hour),
+			}
+			s.Accounts["same@example.com"] = domain.Account{
+				Key:    "same@example.com",
+				Email:  "same@example.com",
+				Health: domain.AccountHealth{Status: domain.HealthReady, UpdatedAt: now},
+				Creds: domain.AccountCredentials{
+					AccessToken:  "old-same",
+					RefreshToken: "rt-same",
+					Expiry:       now.Add(-time.Hour),
+				},
+				AddedAt: now.Add(-time.Hour),
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var enteredDistinct atomic.Int32
+		bothDistinctEntered := make(chan struct{})
+		var sameRefreshCalls atomic.Int32
+
+		oauthClient := &stubOAuthClient{
+			refreshFn: func(_ context.Context, creds domain.AccountCredentials, skew time.Duration, ts time.Time) (domain.AccountCredentials, bool, error) {
+				if creds.AccessToken != "" && !creds.Expiry.IsZero() && creds.Expiry.After(ts.Add(skew)) {
+					return creds, false, nil
+				}
+				switch creds.RefreshToken {
+				case "rt-a", "rt-b":
+					if enteredDistinct.Add(1) == 2 {
+						close(bothDistinctEntered)
+					}
+					select {
+					case <-bothDistinctEntered:
+					case <-time.After(2 * time.Second):
+						return creds, false, errors.New("distinct account refreshes were serialized instead of concurrent")
+					}
+					creds.AccessToken = "fresh-" + creds.RefreshToken
+					creds.Expiry = ts.Add(time.Hour)
+					return creds, true, nil
+				case "rt-same":
+					sameRefreshCalls.Add(1)
+					time.Sleep(25 * time.Millisecond)
+					creds.AccessToken = "fresh-rt-same"
+					creds.Expiry = ts.Add(time.Hour)
+					return creds, true, nil
+				default:
+					return creds, false, fmt.Errorf("unexpected refresh token %q", creds.RefreshToken)
+				}
+			},
+		}
+
+		fetcher := &stubFetcher{
+			fetchFn: func(_ context.Context, token string, opts FetchOptions) (domain.QuotaSnapshot, error) {
+				return domain.QuotaSnapshot{
+					FetchedAt: opts.Now,
+					Source:    domain.QuotaSourceSummary,
+					Tier:      domain.TierFree,
+					Buckets: []domain.QuotaBucket{
+						{GroupID: "gemini-weekly", Pool: domain.PoolGemini, Window: domain.WindowWeekly, RemainingFraction: 1.0},
+					},
+				}, nil
+			},
+		}
+
+		results, err := RefreshAndFetchAll(ctx, st, oauthClient, fetcher, []domain.AccountKey{"a@example.com", "b@example.com"}, FetchOptions{Now: now})
+		if err != nil {
+			t.Fatalf("RefreshAndFetchAll(distinct) error = %v", err)
+		}
+		for _, r := range results {
+			if r.Err != nil || !r.RefreshedAuth || r.Snapshot == nil {
+				t.Fatalf("unexpected distinct result %+v", r)
+			}
+		}
+
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if _, callErr := RefreshAndFetchAll(ctx, st, oauthClient, fetcher, []domain.AccountKey{"same@example.com"}, FetchOptions{Now: now}); callErr != nil {
+					t.Errorf("concurrent same-account RefreshAndFetchAll error = %v", callErr)
+				}
+			}()
+		}
+		wg.Wait()
+		if sameRefreshCalls.Load() != 1 {
+			t.Fatalf("sameRefreshCalls = %d, want 1", sameRefreshCalls.Load())
+		}
+	})
+
+	t.Run("persists completed snapshots when ctx expires before slow accounts finish", func(t *testing.T) {
+		st := newQuotaTestStore(t)
+		_, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.Accounts["fast@example.com"] = domain.Account{
+				Key:    "fast@example.com",
+				Email:  "fast@example.com",
+				Health: domain.AccountHealth{Status: domain.HealthNeedsReauth, Reason: "expired", UpdatedAt: now.Add(-time.Hour)},
+				Creds: domain.AccountCredentials{
+					AccessToken:  "tok-fast",
+					RefreshToken: "rt-fast",
+					Expiry:       now.Add(time.Hour),
+				},
+				Quota: &domain.QuotaSnapshot{
+					FetchedAt:  now.Add(-24 * time.Hour),
+					Source:     domain.QuotaSourceSummary,
+					Tier:       domain.TierPro,
+					FetchError: "missing OAuth client_id",
+				},
+				AddedAt: now.Add(-24 * time.Hour),
+			}
+			s.Accounts["slow@example.com"] = domain.Account{
+				Key:    "slow@example.com",
+				Email:  "slow@example.com",
+				Health: domain.AccountHealth{Status: domain.HealthReady, UpdatedAt: now.Add(-time.Hour)},
+				Creds: domain.AccountCredentials{
+					AccessToken:  "tok-slow",
+					RefreshToken: "rt-slow",
+					Expiry:       now.Add(time.Hour),
+				},
+				Quota: &domain.QuotaSnapshot{
+					FetchedAt: now.Add(-24 * time.Hour),
+					Source:    domain.QuotaSourceSummary,
+					Tier:      domain.TierPro,
+					Buckets: []domain.QuotaBucket{
+						{GroupID: "gemini-5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: 0.77},
+					},
+				},
+				AddedAt: now.Add(-24 * time.Hour),
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		fastFetched := make(chan struct{})
+		var once sync.Once
+		fetcher := &stubFetcher{
+			fetchFn: func(fetchCtx context.Context, token string, opts FetchOptions) (domain.QuotaSnapshot, error) {
+				if token == "tok-fast" {
+					defer once.Do(func() { close(fastFetched) })
+					return domain.QuotaSnapshot{
+						FetchedAt: opts.Now,
+						Source:    domain.QuotaSourceSummary,
+						Tier:      domain.TierFree,
+						Buckets: []domain.QuotaBucket{
+							{GroupID: "gemini-weekly", Pool: domain.PoolGemini, Window: domain.WindowWeekly, RemainingFraction: 0.90},
+						},
+					}, nil
+				}
+				<-fetchCtx.Done()
+				return domain.QuotaSnapshot{}, fetchCtx.Err()
+			},
+		}
+
+		runCtx, cancel := context.WithCancel(ctx)
+		go func() {
+			<-fastFetched
+			// Give fast worker a brief moment to finish writing results[fast] before slow unblocks on cancel.
+			time.Sleep(15 * time.Millisecond)
+			cancel()
+		}()
+
+		results, runErr := RefreshAndFetchAll(runCtx, st, &stubOAuthClient{}, fetcher, nil, FetchOptions{Now: now})
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("RefreshAndFetchAll error = %v, want context.Canceled", runErr)
+		}
+		if len(results) != 2 {
+			t.Fatalf("len(results) = %d, want 2", len(results))
+		}
+
+		after, loadErr := st.Load(ctx)
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		fastAcc := after.Accounts["fast@example.com"]
+		if fastAcc.Quota == nil || fastAcc.Quota.Tier != domain.TierFree || fastAcc.Quota.FetchError != "" {
+			t.Fatalf("fast@example.com Quota = %+v, want TierFree and empty FetchError persisted despite timeout", fastAcc.Quota)
+		}
+		if fastAcc.Health.Status != domain.HealthReady {
+			t.Fatalf("fast@example.com Health = %+v, want HealthReady", fastAcc.Health)
+		}
+
+		slowAcc := after.Accounts["slow@example.com"]
+		if slowAcc.Quota == nil || slowAcc.Quota.FetchError != "" || len(slowAcc.Quota.Buckets) != 1 || slowAcc.Quota.Buckets[0].RemainingFraction != 0.77 {
+			t.Fatalf("slow@example.com cached Quota should remain intact without cancel error: %+v", slowAcc.Quota)
+		}
+	})
+}

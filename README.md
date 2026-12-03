@@ -8,7 +8,7 @@ Make sure you have these dependencies ready before you build or run `multi-anti`
 
 - `agy` CLI version `1.5.10` or newer on your `PATH`. Run `agy --version` to verify.
 - Go `1.26` or newer when building from source.
-- **Optional.** Google OAuth desktop client credentials (`client_id` and `client_secret`). Set them only if you need direct loopback PKCE login without `agy` or offline quota refresh for idle accounts after their 1-hour `access_token` expires.
+- **Optional.** Google OAuth desktop client credentials (`client_id` and `client_secret`). Set them only if you need direct loopback PKCE login without `agy` or direct OAuth token refresh for idle accounts without spawning `agy` (otherwise `multi-anti` refreshes expired idle tokens via `agy` fallback automatically).
 
 ## Installation
 
@@ -63,9 +63,9 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "-X main.version=0.1.0
 CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -ldflags "-X main.version=0.1.0" -o multi-anti.exe .
 ```
 
-#### Optional. Enable offline quota refresh and direct PKCE login
+#### Optional. Enable direct OAuth refresh and loopback PKCE login
 
-Without OAuth client credentials, `multi-anti quota` fetches live quota while an account's `access_token` is valid for about 1 hour, then shows cached quota with a `stale` note once an idle account's token expires. Set a Google OAuth desktop `client_id` and `client_secret` only if you want offline quota refresh for idle accounts or direct loopback PKCE login without `agy`.
+Without OAuth client credentials, `multi-anti quota` refreshes expired idle account tokens automatically via isolated `agy models` fallback, and falls back to cached quota with a `stale` note only if `agy` cannot refresh (for example when offline). Set a Google OAuth desktop `client_id` and `client_secret` only if you want faster direct OAuth refresh without spawning `agy` or direct loopback PKCE login without `agy`.
 
 You can supply OAuth credentials either through runtime environment variables or through build-time `-ldflags`.
 
@@ -223,7 +223,7 @@ multi-anti doctor
 
 `multi-anti quota` (and its `multi-anti usage` alias) prints a ranked account table followed by a compact per-account breakdown across `gemini` and `claude/gpt`. Each row lists `5h` and `wk` remaining percentages to 2 decimal places alongside both the reset countdown (`d/h/m`) and exact local reset timestamp (`YYYY-MM-DD HH:MM +07:00`), plus any active cooldown deadline and cached fetch age.
 
-Without OAuth `client_id`, `multi-anti quota` fetches live quota while an account's `access_token` is valid for about 1 hour, and falls back to cached quota with `stale (set OAuth client_id to refresh offline)` once an idle account's token expires.
+Without OAuth `client_id`, `multi-anti quota` fetches live quota directly while each `access_token` is valid and automatically refreshes expired idle account tokens via `agy` fallback, falling back to cached quota with a `stale` note only if refresh fails (for example when offline).
 
 `multi-anti doctor` exits with code `0` when all required checks pass. It reports warnings or failures for `agy`, `state.json`, native backup SHA256 integrity, account refresh tokens, plugin validation, and `statusLine`, plus `[INFO]` status for `oauth_client` and `SSH_TTY`.
 
@@ -292,7 +292,7 @@ $env:SSH_TTY = "multi-anti"
 
 ### Quota and execution
 
-- `multi-anti quota [--no-refresh|--cached] [--refresh] [--watch[=30s]] [--models] [--pool <gemini|3p|all>] [--json]` (also `usage` or `status`) refreshes CloudCode quota across non-disabled accounts using up to 4 concurrent requests, ranks eligibility, and renders the summary ranking table followed by a compact per-account breakdown (`gemini` and `claude/gpt` with `5h` and `wk` percentages to 2 decimal places, reset countdowns in `d/h/m`, local reset timestamps, cooldown deadlines, and cached fetch ages). Use `--models` for a per-model breakdown, `--watch` to poll periodically, or `--json` for structured output with `generated_at_local`, `fetched_at_local`, `reset_at_local`, `reset_in`, `reset_in_seconds`, `cooldown_until_local`, and `cooldown_remaining_seconds`. When OAuth `client_id` is unset, `multi-anti quota` fetches live quota while an account's `access_token` is valid for about 1 hour and falls back to cached quota with a `stale (set OAuth client_id to refresh offline)` note once an idle account's `access_token` expires.
+- `multi-anti quota [--no-refresh|--cached] [--refresh] [--watch[=30s]] [--models] [--pool <gemini|3p|all>] [--json]` (also `usage` or `status`) refreshes CloudCode quota across non-disabled accounts using up to 4 concurrent requests, ranks eligibility, and renders the summary ranking table followed by a compact per-account breakdown (`gemini` and `claude/gpt` with `5h` and `wk` percentages to 2 decimal places, reset countdowns in `d/h/m`, local reset timestamps, cooldown deadlines, and cached fetch ages). Use `--models` for a per-model breakdown, `--watch` to poll periodically, or `--json` for structured output with `generated_at_local`, `fetched_at_local`, `reset_at_local`, `reset_in`, `reset_in_seconds`, `cooldown_until_local`, and `cooldown_remaining_seconds`. When OAuth `client_id` is unset, `multi-anti quota` automatically refreshes expired idle account tokens via `agy` fallback and falls back to cached quota with a `stale` note only if refresh fails.
 - `multi-anti run [flags] [agy args...] [-- <agy args...>]` (also `agy`) selects the best ready account, stages credentials, and launches `agy`. Always pass `--account <email-or-key>` to choose an account; bare email addresses or managed account names placed before `--` (not after `-p` or another value flag) are rejected before modifying state or invoking `agy`. Unrecognized flags before `--` (such as `-p`, `--print`, `--prompt`, `-c`, `--continue`, `--conversation`, `--effort`, and `--dangerously-skip-permissions`) and all arguments after `--` pass through to `agy`. Passing `--model <val>` selects the matching account quota pool and forwards `--model <val>` to `agy`.
   - `--account <email-or-key>` forces a specific account.
   - `--model <model>` targets the pool for that model and forwards `--model` to `agy`.
@@ -316,8 +316,8 @@ $env:SSH_TTY = "multi-anti"
 
 ## Auto-switch mechanics
 
-1. **Pre-launch selection.** `multi-anti run` refreshes non-disabled accounts unless `--no-refresh` is set, picks the highest-ranked ready account for the target pool (`gemini` or `3p`), and writes the `agy` token file. When OAuth `client_id` is configured, it refreshes expiring OAuth tokens under `refresh.lock`. When `client_id` is unset, `multi-anti run`, `switch`, and `next` still stage accounts that have a `refresh_token` even when `access_token` is expired or absent so `agy` refreshes the token on launch.
-2. **SessionStart hook.** Refreshes latest quotas for all non-disabled managed accounts within a 4s budget (skipped right after `multi-anti run` already refreshed or when `--no-refresh` was passed), then displays the active account, cooldown duration, remaining quota percentage with active reset countdown, and ready count in the UI without injecting prompt bloat into model context. Cached quota displays and selection automatically treat any window whose scheduled `reset_at` has passed as `100%` reset.
+1. **Pre-launch selection.** `multi-anti run` refreshes non-disabled accounts unless `--no-refresh` is set, picks the highest-ranked ready account for the target pool (`gemini` or `3p`), and writes the `agy` token file. When OAuth `client_id` is configured, it refreshes expiring OAuth tokens under per-account refresh locks; when unset, it refreshes expired tokens via `agy` fallback and still stages accounts with a `refresh_token` so `agy` refreshes on launch.
+2. **SessionStart hook.** Refreshes latest quotas for all non-disabled managed accounts within an 8s budget (skipped right after `multi-anti run` already refreshed or when `--no-refresh` was passed), then displays the active account, cooldown duration, remaining quota percentage with active reset countdown, and ready count in the UI without injecting prompt bloat into model context. Cached quota displays and selection automatically treat any window whose scheduled `reset_at` has passed as `100%` reset.
 3. **Stop hook.** When `agy` stops with a quota exhaustion error (`429`, `RESOURCE_EXHAUSTED`, spend cap, credits, token, or window limit) or an expired/revoked OAuth token error (`401`, `UNAUTHENTICATED`, `invalid_grant`), `multi-anti hook stop` resolves subagent `conversationId`s back to the root user conversation, transitions the failing account (`cooldown` or `needs_reauth`), stages the next ready account, and writes a per-run switch signal (`signals/run-<id>.json`). It stages standby accounts that have a `refresh_token` even without OAuth `client_id`.
 4. **Automatic retry and live interactive continuation.** In headless mode (`-p`, `--print`, or `--prompt`), `multi-anti run` detects either the `Stop` hook signal or captured `429` or `RESOURCE_EXHAUSTED` output, cools down the exhausted account, and retries with the next ready account. In interactive mode (enabled by default unless `--no-auto-relaunch` is set), `multi-anti run` watches `signals/run-<id>.json` while `agy` runs; when a quota switch fires, it cleanly terminates the in-memory `agy` session and relaunches with `--conversation <root-id> -i continue` so execution resumes on the newly staged account.
 5. **Token sync-back and `/login` / `/logout` sync.** After `agy` exits (and during `SessionStart` or `statusline` hooks under `SSH_TTY=multi-anti`), `multi-anti` writes refreshed OAuth tokens back to `state.json`, automatically enrolls new accounts signed in via `/login` and switches `active_key`, and soft-clears `active_key` while preserving saved accounts if `/logout` removed the staged native token.
@@ -410,9 +410,9 @@ Restore native `agy` state and remove `multi-anti` files in order:
 
 ### Stale quota on idle accounts without OAuth `client_id`
 
-- **Symptom.** `multi-anti quota` shows `stale (set OAuth client_id to refresh offline)` for an idle account after its 1-hour `access_token` expires.
-- **Cause.** `DefaultClientID` and `DefaultClientSecret` in `internal/oauth/client.go` default to `""`, so `multi-anti` cannot refresh tokens offline while an account sits idle. Launching or switching accounts with `multi-anti run`, `switch`, `next`, or `hook stop` still works because `agy` refreshes the staged token on launch and `SyncBackStagedToken` writes the fresh token back to `state.json` on exit.
-- **Fix.** Run `multi-anti run --account <email-or-key>` so `agy` refreshes that account's token, or configure `MULTI_ANTI_OAUTH_CLIENT_ID` and `MULTI_ANTI_OAUTH_CLIENT_SECRET` in your shell environment or via `-ldflags` for offline refresh. If hooks run from an IDE or non-login shell that skips `~/.bashrc` or `~/.zshrc`, rebuild with `-ldflags` so every subprocess inherits the credentials. If you configured credentials and see `invalid_client`, verify that `MULTI_ANTI_OAUTH_CLIENT_ID` and `MULTI_ANTI_OAUTH_CLIENT_SECRET` belong to the same Google desktop OAuth client.
+- **Symptom.** `multi-anti quota` or `multi-anti ls` notes cached tier/quota may be stale after an idle account's 1-hour `access_token` expires.
+- **Cause.** Without `MULTI_ANTI_OAUTH_CLIENT_ID`, `multi-anti` refreshes expired idle tokens through an isolated `agy models` call; if `agy` is missing from `PATH`, the network is offline, or the refresh token was revoked, `multi-anti` preserves cached quota with a fetch error instead of clearing it.
+- **Fix.** Ensure `agy` is reachable on `PATH` and run `multi-anti quota`, or run `multi-anti run --account <email-or-key>` to refresh interactively. For faster direct OAuth refresh without spawning `agy`, configure `MULTI_ANTI_OAUTH_CLIENT_ID` and `MULTI_ANTI_OAUTH_CLIENT_SECRET` in your shell environment or via `-ldflags`. If you configured credentials and see `invalid_client`, verify that `MULTI_ANTI_OAUTH_CLIENT_ID` and `MULTI_ANTI_OAUTH_CLIENT_SECRET` belong to the same Google desktop OAuth client.
 
 ### Missing `antigravity-oauth-token` on `import --native`
 

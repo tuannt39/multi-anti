@@ -60,6 +60,7 @@ type App struct {
 	version       string
 	binCmd        string
 	agyBin        string
+	customOAuth   bool
 	paths         *platform.Paths
 	store         store.Store
 	oauth         oauth.OAuthClient
@@ -90,9 +91,12 @@ func NewApp(cfg Config) *App {
 		binCmd = resolveBinaryCommand()
 	}
 
+	customOAuth := cfg.OAuth != nil
 	oauthClient := cfg.OAuth
 	if oauthClient == nil {
-		oauthClient = oauth.NewGoogleOAuthClient(oauth.Config{})
+		oauthClient = oauth.NewGoogleOAuthClient(oauth.Config{
+			AgyBinary: agyBin,
+		})
 	}
 	fetcher := cfg.Fetcher
 	if fetcher == nil {
@@ -128,6 +132,7 @@ func NewApp(cfg Config) *App {
 		version:       version,
 		binCmd:        binCmd,
 		agyBin:        agyBin,
+		customOAuth:   customOAuth,
 		paths:         cfg.Paths,
 		store:         cfg.Store,
 		oauth:         oauthClient,
@@ -222,6 +227,16 @@ func (a *App) observeTime() (time.Time, *time.Location) {
 		loc = time.UTC
 	}
 	return raw.UTC(), loc
+}
+
+func (a *App) oauthForAgy(agyBin string) oauth.OAuthClient {
+	trimmed := strings.TrimSpace(agyBin)
+	if a.customOAuth || trimmed == "" || trimmed == a.agyBin {
+		return a.oauth
+	}
+	return oauth.NewGoogleOAuthClient(oauth.Config{
+		AgyBinary: trimmed,
+	})
 }
 
 func (a *App) ensurePaths() (platform.Paths, error) {
@@ -1645,7 +1660,7 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 		agyBin = strings.TrimSpace(parsed.agyBin)
 	}
 
-	res, runErr := launcher.Run(ctx, st, a.oauth, a.fetcher, a.selector, launcher.RunOptions{
+	res, runErr := launcher.Run(ctx, st, a.oauthForAgy(agyBin), a.fetcher, a.selector, launcher.RunOptions{
 		Binary:       agyBin,
 		Args:         parsed.agyArgs,
 		Account:      accountKey,
@@ -2698,7 +2713,7 @@ func checkOAuthClientConfig() DoctorCheckView {
 	return DoctorCheckView{
 		Name:    "oauth_client",
 		Status:  DoctorInfo,
-		Summary: "not configured; login uses agy fallback (set MULTI_ANTI_OAUTH_CLIENT_ID for offline quota refresh)",
+		Summary: "not configured; login and token refresh use agy fallback (set MULTI_ANTI_OAUTH_CLIENT_ID for direct OAuth refresh)",
 	}
 }
 

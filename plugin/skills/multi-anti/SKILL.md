@@ -17,7 +17,7 @@ accounts on quota exhaustion.
 
 - List managed accounts, per-pool quotas (`GEMINI 5h/wk`, `CLAUDE/GPT 5h/wk`) with active reset countdowns (`83%(1h52m)/94%(6d20h)`), cooldown states, and native token drift notes:
   `multi-anti accounts` or `multi-anti list`
-- Check live quota, per-group usage, reset countdowns (`d/h/m`), and local reset timestamps across all accounts while each `access_token` is valid. Set `MULTI_ANTI_OAUTH_CLIENT_ID` optionally for offline refresh once an idle account's 1-hour `access_token` expires, or `multi-anti quota` shows cached quota with a `stale` note:
+- Check live quota, per-group usage, reset countdowns (`d/h/m`), and local reset timestamps across all accounts. Expired idle tokens are refreshed automatically via `agy` fallback; set `MULTI_ANTI_OAUTH_CLIENT_ID` optionally for faster direct OAuth refresh:
   `multi-anti quota` or `multi-anti usage`
   (add `--models`, `--pool <gemini|3p>`, or `--json`)
 - Add or import an account. `multi-anti login` works out of the box via `agy`
@@ -51,7 +51,7 @@ boilerplate paragraphs.
 ## Automatic rotation behavior
 
 1. On `SessionStart`, the plugin refreshes latest quotas for all non-disabled
-   accounts within a 4s budget (unless `multi-anti run` already refreshed within
+   accounts within an 8s budget (unless `multi-anti run` already refreshed within
    15s or used `--no-refresh`), then displays the active account, cooldown
    duration, remaining pool percentage with active reset countdown, and
    available standby count.

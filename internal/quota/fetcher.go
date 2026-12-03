@@ -514,7 +514,7 @@ type AccountRefreshResult struct {
 	Err           error
 }
 
-// RefreshAndFetchAll refreshes expiring credentials under RefreshLockFile, fetches quotas with
+// RefreshAndFetchAll refreshes expiring credentials under per-account refresh locks, fetches quotas with
 // up to 4 concurrent workers, and persists updated credentials, QuotaSnapshots, and health transitions.
 func RefreshAndFetchAll(
 	ctx context.Context,
@@ -576,13 +576,47 @@ func RefreshAndFetchAll(
 	}
 	wg.Wait()
 
-	if ctx.Err() != nil {
-		return results, ctx.Err()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if hasAnySnapshot(results) {
+			persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
+			defer cancel()
+			if finalState, updErr := persistRefreshResults(persistCtx, st, results, now, true); updErr == nil {
+				syncResultHealth(results, finalState)
+			}
+		}
+		return results, ctxErr
 	}
 
-	finalState, err := st.Update(ctx, func(s *domain.StoreState) error {
+	finalState, err := persistRefreshResults(ctx, st, results, now, false)
+	if err != nil {
+		return results, err
+	}
+	syncResultHealth(results, finalState)
+	return results, nil
+}
+
+func hasAnySnapshot(results []AccountRefreshResult) bool {
+	for i := range results {
+		if results[i].Snapshot != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func persistRefreshResults(
+	ctx context.Context,
+	st store.Store,
+	results []AccountRefreshResult,
+	now time.Time,
+	snapshotsOnly bool,
+) (domain.StoreState, error) {
+	return st.Update(ctx, func(s *domain.StoreState) error {
 		for i := range results {
 			res := &results[i]
+			if snapshotsOnly && res.Snapshot == nil {
+				continue
+			}
 			acc, ok := s.Accounts[res.Key]
 			if !ok {
 				continue
@@ -595,7 +629,7 @@ func RefreshAndFetchAll(
 				}
 			}
 
-			if errors.Is(res.Err, oauth.ErrRefreshRevoked) || errors.Is(res.Err, ErrUnauthorized) {
+			if !snapshotsOnly && (errors.Is(res.Err, oauth.ErrRefreshRevoked) || errors.Is(res.Err, ErrUnauthorized)) {
 				acc.Health = domain.AccountHealth{
 					Status:    domain.HealthNeedsReauth,
 					Reason:    res.Err.Error(),
@@ -611,7 +645,7 @@ func RefreshAndFetchAll(
 						UpdatedAt: now,
 					}
 				}
-			} else if res.Err != nil {
+			} else if !snapshotsOnly && res.Err != nil {
 				if acc.Quota != nil {
 					qCopy := *acc.Quota
 					qCopy.FetchError = res.Err.Error()
@@ -630,16 +664,14 @@ func RefreshAndFetchAll(
 		}
 		return nil
 	})
-	if err != nil {
-		return results, err
-	}
+}
 
+func syncResultHealth(results []AccountRefreshResult, finalState domain.StoreState) {
 	for i := range results {
 		if acc, ok := finalState.Accounts[results[i].Key]; ok {
 			results[i].Health = acc.Health
 		}
 	}
-	return results, nil
 }
 
 func processSingleAccount(
@@ -711,7 +743,7 @@ const (
 	RefreshForced
 )
 
-// RefreshAccountToken serializes OAuth refresh under RefreshLockFile, persists updated credentials
+// RefreshAccountToken serializes OAuth refresh under AccountRefreshLockFile, persists updated credentials
 // or HealthNeedsReauth transitions in st, and returns the resulting credentials.
 func RefreshAccountToken(
 	ctx context.Context,
@@ -722,7 +754,7 @@ func RefreshAccountToken(
 	now time.Time,
 	mode RefreshMode,
 ) (creds domain.AccountCredentials, didRefresh bool, revoked bool, err error) {
-	err = platform.WithFileLock(ctx, st.Paths().RefreshLockFile(), false, func() error {
+	err = platform.WithFileLock(ctx, st.Paths().AccountRefreshLockFile(key), false, func() error {
 		latest, loadErr := st.Load(ctx)
 		if loadErr != nil {
 			return loadErr

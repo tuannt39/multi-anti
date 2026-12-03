@@ -30,7 +30,7 @@ const (
 	transcriptTailBytes       = 16 * 1024
 	statusLineStoreBudget     = 150 * time.Millisecond
 	sessionStartStoreBudget   = 300 * time.Millisecond
-	sessionStartRefreshBudget = 4 * time.Second
+	sessionStartRefreshBudget = 8 * time.Second
 	sessionStartFreshWindow   = 15 * time.Second
 	stopHookDedupWindow       = 15 * time.Second
 	maxReasonLen              = 160
@@ -433,7 +433,7 @@ func (h *Handler) HandleStatusLine(ctx context.Context, stdin []byte) (string, e
 	}
 
 	activeKey := resolveStatusLineAccountKey(paths, state, input.Email)
-	if activeKey != "" && len(input.Quota) > 0 {
+	if activeKey != "" && (len(input.Quota) > 0 || inferTierFromStatusLine(input.PlanTier) != domain.TierUnknown) {
 		if updatedState, updated := h.mergeStatusLineQuota(storeCtx, state, activeKey, input, now); updated {
 			state = updatedState
 		}
@@ -1029,26 +1029,31 @@ func applyStatusLineBuckets(acc *domain.Account, input StatusLineInput, now time
 	if acc == nil {
 		return nil, false
 	}
-	if len(input.Quota) == 0 {
+	incomingTier := inferTierFromStatusLine(input.PlanTier)
+	if len(input.Quota) == 0 && (acc.Quota == nil || incomingTier == domain.TierUnknown || acc.Quota.Tier == incomingTier) {
 		return acc.Quota, false
 	}
 
 	var snap domain.QuotaSnapshot
 	created := false
+	changed := false
 	if acc.Quota != nil {
 		snap = *acc.Quota
 		snap.Buckets = slices.Clone(acc.Quota.Buckets)
 		snap.Models = slices.Clone(acc.Quota.Models)
+		if incomingTier != domain.TierUnknown && snap.Tier != incomingTier {
+			snap.Tier = incomingTier
+			changed = true
+		}
 	} else {
 		created = true
 		snap = domain.QuotaSnapshot{
 			FetchedAt: now,
 			Source:    domain.QuotaSourceSummary,
-			Tier:      inferTierFromStatusLine(input.PlanTier),
+			Tier:      incomingTier,
 		}
 	}
 
-	changed := false
 	keys := make([]string, 0, len(input.Quota))
 	for k := range input.Quota {
 		keys = append(keys, k)

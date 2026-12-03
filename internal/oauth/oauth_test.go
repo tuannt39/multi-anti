@@ -13,7 +13,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -892,4 +895,395 @@ func TestOpenBrowserRejectsNonHTTPURLs(t *testing.T) {
 			t.Fatalf("OpenBrowser(%q) = nil, want non-HTTP error", raw)
 		}
 	}
+}
+
+var sharedFakeAgyPath string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "multi-anti-oauth-fake-agy-*")
+	if err != nil {
+		panic(err)
+	}
+	bin, err := compileFakeAgyForOAuthTest(dir)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		panic(err)
+	}
+	sharedFakeAgyPath = bin
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+func compileFakeAgyForOAuthTest(dir string) (string, error) {
+	srcPath := filepath.Join(dir, "main.go")
+	binName := "agy"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(dir, binName)
+
+	src := `package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+func main() {
+	args := os.Args[1:]
+	if len(args) != 1 || args[0] != "models" {
+		fmt.Fprintf(os.Stderr, "unexpected args: %v\n", args)
+		os.Exit(2)
+	}
+
+	homeDir := os.Getenv("HOME")
+	tokPath := filepath.Join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	rawTok, err := os.ReadFile(tokPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read token: %v\n", err)
+		os.Exit(3)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(rawTok, &doc); err != nil {
+		fmt.Fprintf(os.Stderr, "parse token: %v\n", err)
+		os.Exit(4)
+	}
+
+	if logPath := os.Getenv("FAKE_AGY_REFRESH_LOG"); logPath != "" {
+		payload := map[string]any{
+			"args":                    args,
+			"home":                    homeDir,
+			"userprofile":             os.Getenv("USERPROFILE"),
+			"ssh_tty":                 os.Getenv("SSH_TTY"),
+			"xdg_config_home":         os.Getenv("XDG_CONFIG_HOME"),
+			"xdg_data_home":           os.Getenv("XDG_DATA_HOME"),
+			"xdg_cache_home":          os.Getenv("XDG_CACHE_HOME"),
+			"multi_anti_managed":      os.Getenv("MULTI_ANTI_MANAGED"),
+			"multi_anti_account":      os.Getenv("MULTI_ANTI_ACCOUNT"),
+			"multi_anti_isolated":     os.Getenv("MULTI_ANTI_ISOLATED"),
+			"multi_anti_run_id":       os.Getenv("MULTI_ANTI_RUN_ID"),
+			"multi_anti_home":         os.Getenv("MULTI_ANTI_HOME"),
+			"multi_anti_agy_home":     os.Getenv("MULTI_ANTI_AGY_HOME"),
+			"multi_anti_refreshed_at": os.Getenv("MULTI_ANTI_REFRESHED_AT"),
+			"multi_anti_no_refresh":   os.Getenv("MULTI_ANTI_NO_REFRESH"),
+			"staged_token":            doc,
+		}
+		if b, mErr := json.Marshal(payload); mErr == nil {
+			_ = os.WriteFile(logPath, b, 0o600)
+		}
+	}
+
+	switch os.Getenv("FAKE_AGY_REFRESH_MODE") {
+	case "fail":
+		if msg := os.Getenv("FAKE_AGY_FAIL_STDERR"); msg != "" {
+			fmt.Fprintln(os.Stderr, msg)
+		} else {
+			fmt.Fprintln(os.Stderr, "Error: Please sign in to view available models. Launch the CLI without arguments to sign in.")
+		}
+		os.Exit(1)
+	default:
+		tokMap, _ := doc["token"].(map[string]any)
+		if tokMap == nil {
+			tokMap = map[string]any{}
+		}
+		newAT := os.Getenv("FAKE_AGY_NEW_AT")
+		if newAT == "" {
+			newAT = "ya29.refreshed-via-agy"
+		}
+		newExp := os.Getenv("FAKE_AGY_NEW_EXP")
+		if newExp == "" {
+			newExp = time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
+		}
+		tokMap["access_token"] = newAT
+		tokMap["expiry"] = newExp
+		if newRT := os.Getenv("FAKE_AGY_NEW_RT"); newRT != "" {
+			tokMap["refresh_token"] = newRT
+		}
+		doc["token"] = tokMap
+		if os.Getenv("FAKE_AGY_STRIP_IDENTITY") == "1" {
+			delete(doc, "id_token")
+			delete(doc, "id_token_email")
+		}
+		out, mErr := json.MarshalIndent(doc, "", "  ")
+		if mErr != nil {
+			os.Exit(5)
+		}
+		if wErr := os.WriteFile(tokPath, out, 0o600); wErr != nil {
+			os.Exit(6)
+		}
+	}
+}
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0o600); err != nil {
+		return "", err
+	}
+	cmd := exec.Command("go", "build", "-o", binPath, srcPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("compile fake agy: %w\n%s", err, string(out))
+	}
+	return binPath, nil
+}
+
+func TestGoogleOAuthClientRefreshViaAgy(t *testing.T) {
+	now := time.Date(2026, 12, 3, 15, 0, 0, 0, time.UTC)
+
+	t.Run("refreshes expired token via isolated agy models and preserves refresh/id tokens", func(t *testing.T) {
+		setDefaultClientCredentialsForTest(t, "", "")
+		t.Setenv("MULTI_ANTI_OAUTH_CLIENT_ID", "")
+		t.Setenv("MULTI_ANTI_OAUTH_CLIENT_SECRET", "")
+		t.Setenv("MULTI_ANTI_MANAGED", "1")
+		t.Setenv("MULTI_ANTI_ACCOUNT", "alice@example.com")
+		t.Setenv("MULTI_ANTI_ISOLATED", "1")
+		t.Setenv("MULTI_ANTI_RUN_ID", "run-123")
+		t.Setenv("MULTI_ANTI_HOME", "/tmp/data")
+		t.Setenv("MULTI_ANTI_AGY_HOME", "/tmp/agy-home")
+		t.Setenv("MULTI_ANTI_REFRESHED_AT", "1700000000")
+		t.Setenv("MULTI_ANTI_NO_REFRESH", "1")
+
+		logPath := filepath.Join(t.TempDir(), "agy-refresh.json")
+		newExpiry := now.Add(time.Hour)
+		t.Setenv("FAKE_AGY_REFRESH_LOG", logPath)
+		t.Setenv("FAKE_AGY_REFRESH_MODE", "ok")
+		t.Setenv("FAKE_AGY_NEW_AT", "ya29.fresh-agy-at")
+		t.Setenv("FAKE_AGY_NEW_EXP", newExpiry.Format(time.RFC3339Nano))
+		t.Setenv("FAKE_AGY_STRIP_IDENTITY", "1")
+
+		client := NewGoogleOAuthClient(Config{
+			AgyBinary: sharedFakeAgyPath,
+		})
+		creds := domain.AccountCredentials{
+			AccessToken:  "ya29.expired-at",
+			RefreshToken: "1//orig-rt",
+			TokenType:    "Bearer",
+			Expiry:       now.Add(-30 * time.Minute),
+			IDToken:      "hdr.orig-id.sig",
+		}
+
+		got, refreshed, err := client.Refresh(context.Background(), creds, 5*time.Minute, now)
+		if err != nil || !refreshed {
+			t.Fatalf("Refresh() = (%+v, %v, %v), want refreshed=true err=nil", got, refreshed, err)
+		}
+		if got.AccessToken != "ya29.fresh-agy-at" {
+			t.Fatalf("AccessToken = %q, want ya29.fresh-agy-at", got.AccessToken)
+		}
+		if got.RefreshToken != "1//orig-rt" {
+			t.Fatalf("RefreshToken = %q, want 1//orig-rt preserved", got.RefreshToken)
+		}
+		if got.IDToken != "hdr.orig-id.sig" {
+			t.Fatalf("IDToken = %q, want hdr.orig-id.sig preserved", got.IDToken)
+		}
+		if !got.Expiry.Equal(newExpiry) {
+			t.Fatalf("Expiry = %v, want %v", got.Expiry, newExpiry)
+		}
+
+		rawLog, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read agy refresh log: %v", err)
+		}
+		var envLog struct {
+			Args                 []string `json:"args"`
+			Home                 string   `json:"home"`
+			UserProfile          string   `json:"userprofile"`
+			SSHTTY               string   `json:"ssh_tty"`
+			XDGConfigHome        string   `json:"xdg_config_home"`
+			XDGDataHome          string   `json:"xdg_data_home"`
+			XDGCacheHome         string   `json:"xdg_cache_home"`
+			MultiAntiManaged     string   `json:"multi_anti_managed"`
+			MultiAntiAccount     string   `json:"multi_anti_account"`
+			MultiAntiIsolated    string   `json:"multi_anti_isolated"`
+			MultiAntiRunID       string   `json:"multi_anti_run_id"`
+			MultiAntiHome        string   `json:"multi_anti_home"`
+			MultiAntiAgyHome     string   `json:"multi_anti_agy_home"`
+			MultiAntiRefreshedAt string   `json:"multi_anti_refreshed_at"`
+			MultiAntiNoRefresh   string   `json:"multi_anti_no_refresh"`
+			StagedToken          struct {
+				Token struct {
+					AccessToken  string `json:"access_token"`
+					RefreshToken string `json:"refresh_token"`
+					Expiry       string `json:"expiry"`
+				} `json:"token"`
+			} `json:"staged_token"`
+		}
+		if err := json.Unmarshal(rawLog, &envLog); err != nil {
+			t.Fatalf("parse agy refresh log: %v", err)
+		}
+		if envLog.SSHTTY != "multi-anti" {
+			t.Fatalf("SSH_TTY = %q, want multi-anti", envLog.SSHTTY)
+		}
+		if envLog.Home == "" || envLog.UserProfile != envLog.Home {
+			t.Fatalf("isolated HOME/USERPROFILE mismatch: home=%q userprofile=%q", envLog.Home, envLog.UserProfile)
+		}
+		if envLog.MultiAntiManaged != "" || envLog.MultiAntiAccount != "" || envLog.MultiAntiIsolated != "" ||
+			envLog.MultiAntiRunID != "" || envLog.MultiAntiHome != "" || envLog.MultiAntiAgyHome != "" ||
+			envLog.MultiAntiRefreshedAt != "" || envLog.MultiAntiNoRefresh != "" {
+			t.Fatalf("MULTI_ANTI_* env vars leaked into agy refresh subprocess: %+v", envLog)
+		}
+		if envLog.StagedToken.Token.Expiry != "2000-01-01T00:00:00Z" {
+			t.Fatalf("staged expiry = %q, want 2000-01-01T00:00:00Z", envLog.StagedToken.Token.Expiry)
+		}
+	})
+
+	t.Run("works when AccessToken and IDToken are empty (refresh-token-only account)", func(t *testing.T) {
+		setDefaultClientCredentialsForTest(t, "", "")
+		t.Setenv("MULTI_ANTI_OAUTH_CLIENT_ID", "")
+		t.Setenv("MULTI_ANTI_OAUTH_CLIENT_SECRET", "")
+
+		logPath := filepath.Join(t.TempDir(), "agy-refresh.json")
+		newExpiry := now.Add(time.Hour)
+		t.Setenv("FAKE_AGY_REFRESH_LOG", logPath)
+		t.Setenv("FAKE_AGY_REFRESH_MODE", "ok")
+		t.Setenv("FAKE_AGY_NEW_AT", "ya29.from-rt-only")
+		t.Setenv("FAKE_AGY_NEW_EXP", newExpiry.Format(time.RFC3339Nano))
+		t.Setenv("FAKE_AGY_NEW_RT", "1//rotated-rt")
+		t.Setenv("FAKE_AGY_STRIP_IDENTITY", "1")
+
+		client := NewGoogleOAuthClient(Config{
+			AgyBinary: sharedFakeAgyPath,
+		})
+		creds := domain.AccountCredentials{
+			RefreshToken: "1//rt-only",
+		}
+
+		got, refreshed, err := client.Refresh(context.Background(), creds, 5*time.Minute, now)
+		if err != nil || !refreshed {
+			t.Fatalf("Refresh() = (%+v, %v, %v), want refreshed=true err=nil", got, refreshed, err)
+		}
+		if got.AccessToken != "ya29.from-rt-only" || got.RefreshToken != "1//rotated-rt" {
+			t.Fatalf("updated creds = %+v", got)
+		}
+
+		rawLog, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read agy refresh log: %v", err)
+		}
+		var envLog struct {
+			StagedToken struct {
+				Token struct {
+					AccessToken string `json:"access_token"`
+					Expiry      string `json:"expiry"`
+				} `json:"token"`
+			} `json:"staged_token"`
+		}
+		if err := json.Unmarshal(rawLog, &envLog); err != nil {
+			t.Fatalf("parse agy refresh log: %v", err)
+		}
+		if strings.TrimSpace(envLog.StagedToken.Token.AccessToken) == "" {
+			t.Fatalf("expected non-empty placeholder staged access_token for agy models")
+		}
+		if envLog.StagedToken.Token.Expiry != "2000-01-01T00:00:00Z" {
+			t.Fatalf("staged expiry = %q, want 2000-01-01T00:00:00Z", envLog.StagedToken.Token.Expiry)
+		}
+	})
+
+	t.Run("returns ErrMissingClientID without spawning agy when token is within skew but still valid", func(t *testing.T) {
+		setDefaultClientCredentialsForTest(t, "", "")
+		t.Setenv("MULTI_ANTI_OAUTH_CLIENT_ID", "")
+		t.Setenv("MULTI_ANTI_OAUTH_CLIENT_SECRET", "")
+
+		logPath := filepath.Join(t.TempDir(), "should-not-exist.json")
+		t.Setenv("FAKE_AGY_REFRESH_LOG", logPath)
+
+		client := NewGoogleOAuthClient(Config{
+			AgyBinary: sharedFakeAgyPath,
+		})
+		creds := domain.AccountCredentials{
+			AccessToken:  "ya29.still-valid-within-skew",
+			RefreshToken: "1//keep-me",
+			Expiry:       now.Add(2 * time.Minute),
+		}
+
+		got, refreshed, err := client.Refresh(context.Background(), creds, 5*time.Minute, now)
+		if refreshed || !errors.Is(err, ErrMissingClientID) {
+			t.Fatalf("Refresh() = (%+v, %v, %v), want refreshed=false ErrMissingClientID", got, refreshed, err)
+		}
+		if _, statErr := os.Stat(logPath); !os.IsNotExist(statErr) {
+			t.Fatalf("agy should not have been spawned when token is still valid within skew")
+		}
+	})
+
+	t.Run("invokes agy models when Expiry is zero even with AccessToken (forced 401 refresh)", func(t *testing.T) {
+		setDefaultClientCredentialsForTest(t, "", "")
+		t.Setenv("MULTI_ANTI_OAUTH_CLIENT_ID", "")
+		t.Setenv("MULTI_ANTI_OAUTH_CLIENT_SECRET", "")
+
+		logPath := filepath.Join(t.TempDir(), "forced-refresh.json")
+		newExpiry := now.Add(time.Hour)
+		t.Setenv("FAKE_AGY_REFRESH_LOG", logPath)
+		t.Setenv("FAKE_AGY_REFRESH_MODE", "ok")
+		t.Setenv("FAKE_AGY_NEW_AT", "ya29.forced-new")
+		t.Setenv("FAKE_AGY_NEW_EXP", newExpiry.Format(time.RFC3339Nano))
+
+		client := NewGoogleOAuthClient(Config{
+			AgyBinary: sharedFakeAgyPath,
+		})
+		creds := domain.AccountCredentials{
+			AccessToken:  "ya29.rejected-401",
+			RefreshToken: "1//rt",
+		}
+
+		got, refreshed, err := client.Refresh(context.Background(), creds, 5*time.Minute, now)
+		if err != nil || !refreshed || got.AccessToken != "ya29.forced-new" {
+			t.Fatalf("forced Refresh() = (%+v, %v, %v), want ya29.forced-new", got, refreshed, err)
+		}
+		if _, statErr := os.Stat(logPath); statErr != nil {
+			t.Fatalf("expected agy to be invoked on forced refresh: %v", statErr)
+		}
+	})
+
+	t.Run("returns non-revoked redacted error when agy fails", func(t *testing.T) {
+		setDefaultClientCredentialsForTest(t, "", "")
+		t.Setenv("MULTI_ANTI_OAUTH_CLIENT_ID", "")
+		t.Setenv("MULTI_ANTI_OAUTH_CLIENT_SECRET", "")
+		t.Setenv("FAKE_AGY_REFRESH_LOG", "")
+		t.Setenv("FAKE_AGY_REFRESH_MODE", "fail")
+		t.Setenv("FAKE_AGY_FAIL_STDERR", "Error: failed with ya29.old-secret and 1//secret-refresh-tok and hdr.id-secret.sig")
+
+		client := NewGoogleOAuthClient(Config{
+			AgyBinary: sharedFakeAgyPath,
+		})
+		creds := domain.AccountCredentials{
+			AccessToken:  "ya29.old-secret",
+			RefreshToken: "1//secret-refresh-tok",
+			IDToken:      "hdr.id-secret.sig",
+			Expiry:       now.Add(-time.Minute),
+		}
+
+		got, refreshed, err := client.Refresh(context.Background(), creds, 5*time.Minute, now)
+		if err == nil || refreshed {
+			t.Fatalf("Refresh() = (%+v, %v, %v), want non-nil error and refreshed=false", got, refreshed, err)
+		}
+		if errors.Is(err, ErrRefreshRevoked) {
+			t.Fatalf("Refresh() error = %v, must NOT wrap ErrRefreshRevoked on agy failure", err)
+		}
+		msg := err.Error()
+		for _, secret := range []string{"ya29.old-secret", "1//secret-refresh-tok", "hdr.id-secret.sig"} {
+			if strings.Contains(msg, secret) {
+				t.Fatalf("error leaked secret %q: %s", secret, msg)
+			}
+		}
+	})
+
+	t.Run("falls back to ErrMissingClientID when AgyBinary is not found", func(t *testing.T) {
+		setDefaultClientCredentialsForTest(t, "", "")
+		t.Setenv("MULTI_ANTI_OAUTH_CLIENT_ID", "")
+		t.Setenv("MULTI_ANTI_OAUTH_CLIENT_SECRET", "")
+
+		client := NewGoogleOAuthClient(Config{
+			AgyBinary: filepath.Join(t.TempDir(), "nonexistent-agy-bin"),
+		})
+		creds := domain.AccountCredentials{
+			AccessToken:  "ya29.expired",
+			RefreshToken: "1//rt",
+			Expiry:       now.Add(-time.Minute),
+		}
+
+		_, refreshed, err := client.Refresh(context.Background(), creds, 5*time.Minute, now)
+		if refreshed || !errors.Is(err, ErrMissingClientID) {
+			t.Fatalf("Refresh() = (%v, %v), want refreshed=false ErrMissingClientID", refreshed, err)
+		}
+	})
 }

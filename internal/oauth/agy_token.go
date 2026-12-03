@@ -134,38 +134,12 @@ type rawTokenFile struct {
 // DecodeAgyTokenFile parses native agy 1.5.10 token files as well as flat OAuth JSON fallbacks
 // and packed "refresh_token|projectId" strings.
 func DecodeAgyTokenFile(data []byte) (domain.AccountIdentity, domain.AccountCredentials, error) {
-	var raw rawTokenFile
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return domain.AccountIdentity{}, domain.AccountCredentials{}, fmt.Errorf("parse agy token file: %w", err)
-	}
-
-	var nestedAccess, nestedType, nestedRefresh string
-	var nestedExpiry json.RawMessage
-	if raw.Token != nil {
-		nestedAccess = raw.Token.AccessToken
-		nestedType = raw.Token.TokenType
-		nestedRefresh = raw.Token.RefreshToken
-		nestedExpiry = raw.Token.Expiry
-	}
-
-	accessToken := firstNonEmpty(nestedAccess, raw.AccessToken)
-	refreshToken := unpackRefreshToken(firstNonEmpty(nestedRefresh, raw.RefreshToken))
-	if accessToken == "" && refreshToken == "" {
-		return domain.AccountIdentity{}, domain.AccountCredentials{}, ErrMissingToken
-	}
-
-	tokenType := firstNonEmpty(nestedType, raw.TokenType)
-	if tokenType == "" {
-		tokenType = "Bearer"
-	}
-
-	expiry, err := parseFirstExpiry(nestedExpiry, raw.Expiry, raw.ExpiresAt, raw.ExpiryDate)
+	raw, creds, err := decodeRawAgyToken(data)
 	if err != nil {
 		return domain.AccountIdentity{}, domain.AccountCredentials{}, err
 	}
 
-	idToken := strings.TrimSpace(raw.IDToken)
-	jwtEmail, jwtSub, jwtName := extractIDTokenClaims(idToken)
+	jwtEmail, jwtSub, jwtName := extractIDTokenClaims(creds.IDToken)
 
 	email := firstNonEmpty(raw.IDTokenEmail, raw.Email, jwtEmail)
 	accountID := firstNonEmpty(raw.AccountID, raw.Sub, jwtSub)
@@ -182,15 +156,49 @@ func DecodeAgyTokenFile(data []byte) (domain.AccountIdentity, domain.AccountCred
 		AccountID:   accountID,
 		DisplayName: displayName,
 	}
+	return identity, creds, nil
+}
+
+func decodeRawAgyToken(data []byte) (rawTokenFile, domain.AccountCredentials, error) {
+	var raw rawTokenFile
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return rawTokenFile{}, domain.AccountCredentials{}, fmt.Errorf("parse agy token file: %w", err)
+	}
+
+	var nestedAccess, nestedType, nestedRefresh string
+	var nestedExpiry json.RawMessage
+	if raw.Token != nil {
+		nestedAccess = raw.Token.AccessToken
+		nestedType = raw.Token.TokenType
+		nestedRefresh = raw.Token.RefreshToken
+		nestedExpiry = raw.Token.Expiry
+	}
+
+	accessToken := firstNonEmpty(nestedAccess, raw.AccessToken)
+	refreshToken := unpackRefreshToken(firstNonEmpty(nestedRefresh, raw.RefreshToken))
+	if accessToken == "" && refreshToken == "" {
+		return rawTokenFile{}, domain.AccountCredentials{}, ErrMissingToken
+	}
+
+	tokenType := firstNonEmpty(nestedType, raw.TokenType)
+	if tokenType == "" {
+		tokenType = "Bearer"
+	}
+
+	expiry, err := parseFirstExpiry(nestedExpiry, raw.Expiry, raw.ExpiresAt, raw.ExpiryDate)
+	if err != nil {
+		return rawTokenFile{}, domain.AccountCredentials{}, err
+	}
+
 	creds := domain.AccountCredentials{
 		AccessToken:  accessToken,
 		RefreshToken: refreshToken,
 		TokenType:    tokenType,
 		Expiry:       expiry,
-		IDToken:      idToken,
+		IDToken:      strings.TrimSpace(raw.IDToken),
 		ClientID:     strings.TrimSpace(raw.ClientID),
 	}
-	return identity, creds, nil
+	return raw, creds, nil
 }
 
 // ExtractIDTokenClaims decodes unverified JWT claims to read email and sub.

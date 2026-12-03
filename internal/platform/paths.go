@@ -96,6 +96,14 @@ func (p Paths) StateLockFile() string { return filepath.Join(p.dataDir, "state.l
 // RefreshLockFile returns the lock file path serializing token refresh operations.
 func (p Paths) RefreshLockFile() string { return filepath.Join(p.dataDir, "refresh.lock") }
 
+// AccountRefreshLockFile returns a per-account lock file path serializing token refreshes for key.
+func (p Paths) AccountRefreshLockFile(key domain.AccountKey) string {
+	if strings.TrimSpace(string(key)) == "" {
+		return p.RefreshLockFile()
+	}
+	return filepath.Join(p.dataDir, "locks", "refresh-"+profileSlug(key)+".lock")
+}
+
 // SignalsDir returns the directory storing Stop-hook to launcher handoff signals.
 func (p Paths) SignalsDir() string { return filepath.Join(p.dataDir, "signals") }
 
