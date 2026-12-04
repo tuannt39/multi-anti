@@ -26,9 +26,11 @@ import (
 )
 
 const (
-	headlessCaptureMaxBytes   = 64 * 1024
-	defaultSignalPollInterval = 200 * time.Millisecond
-	defaultSignalGraceDelay   = 400 * time.Millisecond
+	headlessCaptureMaxBytes           = 64 * 1024
+	defaultSignalPollInterval         = 200 * time.Millisecond
+	defaultSignalGraceDelay           = 400 * time.Millisecond
+	defaultInteractiveRefreshInterval = 10 * time.Minute
+	interactiveRefreshTickBudget      = 30 * time.Second
 )
 
 // RunOptions configures launching and managing an agy child process.
@@ -45,11 +47,14 @@ type RunOptions struct {
 	MaxSwitches        int
 	SignalPollInterval time.Duration
 	SignalGraceDelay   time.Duration
-	Stdin              io.Reader
-	Stdout      io.Writer
-	Stderr      io.Writer
-	ExtraEnv    []string
-	Now         func() time.Time
+	// RefreshInterval controls periodic background quota refreshes for all accounts during interactive runs.
+	// Zero defaults to 10 minutes; a negative value disables periodic background refresh.
+	RefreshInterval time.Duration
+	Stdin           io.Reader
+	Stdout          io.Writer
+	Stderr          io.Writer
+	ExtraEnv        []string
+	Now             func() time.Time
 }
 
 // RunResult summarizes the child exit code and any account switches executed during Run.
@@ -194,6 +199,10 @@ func Run(
 			hasLiveSig bool
 			runErr     error
 		)
+		stopBgRefresh := func() {}
+		if !headless {
+			stopBgRefresh = startInteractiveQuotaRefresher(ctx, st, oauthClient, fetcher, sel, opts, nowFn)
+		}
 		if !headless && opts.AutoRelaunch && switchesUsed < opts.MaxSwitches {
 			liveSig, hasLiveSig, runErr = runInteractiveWithSignalWatch(
 				ctx,
@@ -208,6 +217,7 @@ func Run(
 		} else {
 			runErr = cmd.Run()
 		}
+		stopBgRefresh()
 		syncSessionAuthAfterRun(ctx, st, prepared, nowFn().UTC())
 
 		if ctx.Err() != nil {
@@ -351,6 +361,47 @@ func markHeadlessCooldown(
 		s.Accounts[key] = acc
 		return nil
 	})
+}
+
+func startInteractiveQuotaRefresher(
+	ctx context.Context,
+	st store.Store,
+	oauthClient oauth.OAuthClient,
+	fetcher quota.QuotaFetcher,
+	sel selector.Selector,
+	opts RunOptions,
+	nowFn func() time.Time,
+) func() {
+	if opts.NoRefresh || fetcher == nil || opts.RefreshInterval < 0 {
+		return func() {}
+	}
+	interval := opts.RefreshInterval
+	if interval == 0 {
+		interval = defaultInteractiveRefreshInterval
+	}
+	bgCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-ticker.C:
+				tickCtx, tickCancel := context.WithTimeout(store.WithNoSync(bgCtx), interactiveRefreshTickBudget)
+				now := nowFn().UTC()
+				_, _ = quota.RefreshAndFetchAll(tickCtx, st, oauthClient, fetcher, nil, quota.FetchOptions{Now: now})
+				_ = hook.RefreshStatusLineCache(tickCtx, st, sel, now)
+				tickCancel()
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 func isHeadlessArgs(args []string) bool {

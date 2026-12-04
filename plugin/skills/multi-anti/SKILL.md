@@ -74,7 +74,9 @@ boilerplate paragraphs.
    `CLAUDE/GPT 5h/wk` remaining percentages with active reset countdowns
    (`83%(1h52m)/94%(6d20h)`), and status. On Windows, `statusLine` reads
    `<data_dir>\multi-anti-statusline.txt` via `cmd.exe` built-in `type`,
-   kept fresh by `SessionStart`, `Stop`, and state-updating CLI commands.
+   kept fresh by `SessionStart`, `Stop`, state-updating CLI commands, and
+   10-minute periodic background refreshes across all non-disabled accounts
+   during interactive `multi-anti run` (skipped when `--no-refresh` is set).
    Because `SessionStart` includes the compact table in its `systemMessage` and
    interactive `multi-anti run` prints it to `stderr` on launch, Windows users
    hitting `agy`'s 5s `statusLine` timeout can run `multi-anti statusline uninstall`

@@ -1342,3 +1342,193 @@ func TestPrepareLaunchExplicitAccountRefreshesAllAccounts(t *testing.T) {
 		t.Fatalf("unexpected MULTI_ANTI_REFRESHED_AT when NoRefresh=true")
 	}
 }
+
+func TestInteractiveRunRefreshesAllAccountsPeriodically(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 4, 11, 0, 0, 0, time.UTC)
+
+	waitBin := buildFakeAgyBinary(t, `package main
+
+import (
+	"os"
+	"strconv"
+	"time"
+)
+
+func main() {
+	if raw := os.Getenv("FAKE_SLEEP_MS"); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+			time.Sleep(time.Duration(ms) * time.Millisecond)
+		}
+		return
+	}
+	stopFile := os.Getenv("FAKE_STOP_FILE")
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(stopFile); err == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	os.Exit(1)
+}
+`)
+
+	t.Run("refreshes all accounts and statusline cache on tick", func(t *testing.T) {
+		_, paths, st := setupLauncherEnv(t)
+		alice := makeLauncherAccount("alice@example.com", 0.80, "tok-alice", "ref-alice", now.Add(time.Hour))
+		bob := makeLauncherAccount("bob@example.com", 0.60, "tok-bob", "ref-bob", now.Add(time.Hour))
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.Accounts[alice.Key] = alice
+			s.Accounts[bob.Key] = bob
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var mu sync.Mutex
+		calls := map[string]int{}
+		fetcher := &stubFetcher{
+			fetchFn: func(_ context.Context, token string, opts quota.FetchOptions) (domain.QuotaSnapshot, error) {
+				mu.Lock()
+				calls[token]++
+				n := calls[token]
+				mu.Unlock()
+				rem := 0.80
+				if token == "tok-bob" {
+					rem = 0.60
+				}
+				if n >= 2 {
+					if token == "tok-alice" {
+						rem = 0.55
+					} else if token == "tok-bob" {
+						rem = 0.92
+					}
+				}
+				return domain.QuotaSnapshot{
+					FetchedAt: opts.Now,
+					Source:    domain.QuotaSourceSummary,
+					Tier:      domain.TierPro,
+					Buckets: []domain.QuotaBucket{
+						{GroupID: "gemini-5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: rem},
+					},
+				}, nil
+			},
+		}
+
+		stopFile := filepath.Join(t.TempDir(), "stop")
+		type runOut struct {
+			res RunResult
+			err error
+		}
+		runCh := make(chan runOut, 1)
+		var stdout, stderr bytes.Buffer
+		go func() {
+			res, err := Run(ctx, st, &stubOAuth{}, fetcher, selector.NewDefaultSelector(), RunOptions{
+				Binary:          waitBin,
+				RefreshInterval: 30 * time.Millisecond,
+				AutoRelaunch:    false,
+				Stdin:           strings.NewReader(""),
+				Stdout:          &stdout,
+				Stderr:          &stderr,
+				ExtraEnv:        []string{"FAKE_STOP_FILE=" + stopFile},
+				Now:             func() time.Time { return now },
+			})
+			runCh <- runOut{res: res, err: err}
+		}()
+
+		cachePath := paths.StatusLineCacheFile()
+		deadline := time.Now().Add(5 * time.Second)
+		refreshedCache := false
+		for time.Now().Before(deadline) {
+			if raw, err := os.ReadFile(cachePath); err == nil {
+				text := string(raw)
+				if strings.Contains(text, "55%") && strings.Contains(text, "92%") {
+					refreshedCache = true
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if err := os.WriteFile(stopFile, []byte("stop"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		out := <-runCh
+		if out.err != nil {
+			t.Fatalf("Run() error = %v", out.err)
+		}
+		if out.res.ExitCode != 0 {
+			t.Fatalf("Run() ExitCode = %d, want 0 (stderr=%s)", out.res.ExitCode, stderr.String())
+		}
+		if !refreshedCache {
+			raw, _ := os.ReadFile(cachePath)
+			t.Fatalf("statusline cache did not refresh to 55%%/92%% in time; got:\n%s", string(raw))
+		}
+
+		stAfter, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := stAfter.Accounts[alice.Key].Quota.Buckets[0].RemainingFraction; got != 0.55 {
+			t.Fatalf("alice remaining = %v, want 0.55", got)
+		}
+		if got := stAfter.Accounts[bob.Key].Quota.Buckets[0].RemainingFraction; got != 0.92 {
+			t.Fatalf("bob remaining = %v, want 0.92", got)
+		}
+	})
+
+	t.Run("skips periodic refresh when NoRefresh is set", func(t *testing.T) {
+		_, _, st := setupLauncherEnv(t)
+		alice := makeLauncherAccount("alice@example.com", 0.80, "tok-alice", "ref-alice", now.Add(time.Hour))
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.Accounts[alice.Key] = alice
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var mu sync.Mutex
+		totalCalls := 0
+		fetcher := &stubFetcher{
+			fetchFn: func(_ context.Context, _ string, opts quota.FetchOptions) (domain.QuotaSnapshot, error) {
+				mu.Lock()
+				totalCalls++
+				mu.Unlock()
+				return domain.QuotaSnapshot{
+					FetchedAt: opts.Now,
+					Source:    domain.QuotaSourceSummary,
+					Tier:      domain.TierPro,
+					Buckets: []domain.QuotaBucket{
+						{GroupID: "gemini-5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: 0.80},
+					},
+				}, nil
+			},
+		}
+
+		var stdout, stderr bytes.Buffer
+		res, err := Run(ctx, st, &stubOAuth{}, fetcher, selector.NewDefaultSelector(), RunOptions{
+			Binary:          waitBin,
+			NoRefresh:       true,
+			RefreshInterval: 20 * time.Millisecond,
+			AutoRelaunch:    false,
+			Stdin:           strings.NewReader(""),
+			Stdout:          &stdout,
+			Stderr:          &stderr,
+			ExtraEnv:        []string{"FAKE_SLEEP_MS=80"},
+			Now:             func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("Run(NoRefresh) error = %v", err)
+		}
+		if res.ExitCode != 0 {
+			t.Fatalf("Run(NoRefresh) ExitCode = %d, want 0", res.ExitCode)
+		}
+		mu.Lock()
+		gotCalls := totalCalls
+		mu.Unlock()
+		if gotCalls != 0 {
+			t.Fatalf("expected 0 fetcher calls when NoRefresh=true, got %d", gotCalls)
+		}
+	})
+}
