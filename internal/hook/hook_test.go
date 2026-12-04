@@ -1485,9 +1485,12 @@ func TestInstallerPluginAndStatusLine(t *testing.T) {
 			t.Fatalf("linux statusLine command = %q", got)
 		}
 		winStatusCmd := statusLineCommandForOS("windows", `C:\bin\multi-anti.exe`, `C:\Users\runner\AppData\Local\multi-anti\multi-anti-statusline.txt`)
-		wantWinStatusCmd := `if exist "C:\Users\runner\AppData\Local\multi-anti\multi-anti-statusline.txt" type "C:\Users\runner\AppData\Local\multi-anti\multi-anti-statusline.txt"`
+		wantWinStatusCmd := `if exist C:\Users\runner\AppData\Local\multi-anti\multi-anti-statusline.txt type C:\Users\runner\AppData\Local\multi-anti\multi-anti-statusline.txt`
 		if winStatusCmd != wantWinStatusCmd {
 			t.Fatalf("windows statusLine command = %q, want %q", winStatusCmd, wantWinStatusCmd)
+		}
+		if strings.Contains(winStatusCmd, `"`) {
+			t.Fatalf("windows statusLine command unexpectedly contained double quotes: %q", winStatusCmd)
 		}
 		rawCfg, err := json.Marshal(statusLineConfig{Type: "command", Command: winStatusCmd, StackWithDefault: true})
 		if err != nil {
@@ -1495,6 +1498,22 @@ func TestInstallerPluginAndStatusLine(t *testing.T) {
 		}
 		if !isMultiAntiStatusLine(rawCfg) {
 			t.Fatalf("expected isMultiAntiStatusLine=true for %s", rawCfg)
+		}
+
+		spacedCmd := statusLineCommandForOS("windows", `C:\bin\multi-anti.exe`, `C:\Users\John Doe\AppData\Local\multi-anti\multi-anti-statusline.txt`)
+		wantSpacedCmd := `cd /d C:\Users\John Doe\AppData\Local\multi-anti 2>nul && (if exist multi-anti-statusline.txt type multi-anti-statusline.txt) || exit /b 0`
+		if spacedCmd != wantSpacedCmd {
+			t.Fatalf("windows spaced statusLine command = %q, want %q", spacedCmd, wantSpacedCmd)
+		}
+		if strings.Contains(spacedCmd, `"`) {
+			t.Fatalf("windows spaced statusLine command unexpectedly contained double quotes: %q", spacedCmd)
+		}
+		spacedCfg, err := json.Marshal(statusLineConfig{Type: "command", Command: spacedCmd, StackWithDefault: true})
+		if err != nil {
+			t.Fatalf("marshal spaced statusLineConfig error = %v", err)
+		}
+		if !isMultiAntiStatusLine(spacedCfg) {
+			t.Fatalf("expected isMultiAntiStatusLine=true for %s", spacedCfg)
 		}
 	})
 }
@@ -2321,5 +2340,46 @@ func TestStatusLineCacheLifecycle(t *testing.T) {
 	}
 	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
 		t.Fatalf("expected statusline cache %q removed on UninstallStatusLine, err=%v", cachePath, err)
+	}
+}
+
+func TestWindowsStatusLineCommandRunsUnderExecCmd(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows-only exec cmd /c test")
+	}
+
+	for _, dirName := range []string{"nospace", "user with spaces"} {
+		t.Run(dirName, func(t *testing.T) {
+			subDir := filepath.Join(t.TempDir(), dirName)
+			if err := os.MkdirAll(subDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			cachePath := filepath.Join(subDir, "multi-anti-statusline.txt")
+			if err := os.WriteFile(cachePath, []byte("multi-anti  STATUS\n* alice@example.com  active\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			cmdStr := statusLineCommandForOS("windows", `C:\bin\multi-anti.exe`, cachePath)
+			out, err := exec.Command("cmd", "/c", cmdStr).CombinedOutput()
+			if err != nil || !strings.Contains(string(out), "* alice@example.com") {
+				t.Fatalf("exec cmd /c %q with existing file failed: err=%v out=%q", cmdStr, err, string(out))
+			}
+
+			if err := os.Remove(cachePath); err != nil {
+				t.Fatal(err)
+			}
+			out, err = exec.Command("cmd", "/c", cmdStr).CombinedOutput()
+			if err != nil || strings.TrimSpace(string(out)) != "" {
+				t.Fatalf("exec cmd /c %q with missing file failed: err=%v out=%q", cmdStr, err, string(out))
+			}
+
+			if err := os.RemoveAll(subDir); err != nil {
+				t.Fatal(err)
+			}
+			out, err = exec.Command("cmd", "/c", cmdStr).CombinedOutput()
+			if err != nil || strings.TrimSpace(string(out)) != "" {
+				t.Fatalf("exec cmd /c %q with missing dir failed: err=%v out=%q", cmdStr, err, string(out))
+			}
+		})
 	}
 }

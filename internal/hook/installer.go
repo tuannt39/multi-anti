@@ -278,10 +278,28 @@ func quoteCommandForOS(goos, bin, subArgs string) string {
 
 func statusLineCommandForOS(goos, binaryCmd, cachePath string) string {
 	if goos == "windows" && strings.TrimSpace(cachePath) != "" {
-		clean := filepath.Clean(strings.TrimSpace(cachePath))
+		clean := strings.TrimSpace(cachePath)
+		if runtime.GOOS == "windows" {
+			clean = filepath.Clean(clean)
+		}
+		if !strings.ContainsAny(clean, " \t\"&|<>^()%!") {
+			return fmt.Sprintf("if exist %s type %s", clean, clean)
+		}
+		dir, base := splitWindowsPath(clean)
+		if dir != "" && !strings.ContainsAny(dir, "\"&|<>^()%!") && !strings.ContainsAny(base, " \t\"&|<>^()%!") {
+			return fmt.Sprintf("cd /d %s 2>nul && (if exist %s type %s) || exit /b 0", dir, base, base)
+		}
 		return fmt.Sprintf(`if exist "%s" type "%s"`, clean, clean)
 	}
 	return quoteCommandForOS(goos, binaryCmd, "statusline")
+}
+
+func splitWindowsPath(p string) (dir, base string) {
+	idx := strings.LastIndexAny(p, `\/`)
+	if idx < 0 {
+		return "", p
+	}
+	return p[:idx], p[idx+1:]
 }
 
 func quoteArgForOS(goos, arg string) string {
