@@ -159,6 +159,11 @@ func TestHandleSessionStart(t *testing.T) {
 		if !strings.Contains(sm.SystemMessage, "alice@example.com") || !strings.Contains(sm.SystemMessage, "72%") || !strings.Contains(sm.SystemMessage, "2/2") {
 			t.Fatalf("unexpected systemMessage: %q", sm.SystemMessage)
 		}
+		for _, want := range []string{"```text", "GEMINI 5h/wk", "CLAUDE/GPT 5h/wk", "* alice@example.com", "> bob@example.com"} {
+			if !strings.Contains(sm.SystemMessage, want) {
+				t.Fatalf("systemMessage missing %q:\n%s", want, sm.SystemMessage)
+			}
+		}
 		if strings.Contains(string(out), "secret-") {
 			t.Fatalf("output leaked token secret: %s", out)
 		}
@@ -2298,6 +2303,14 @@ func TestStatusLineCacheLifecycle(t *testing.T) {
 	}
 	if !strings.Contains(string(cachedAfterStop), "* bob@example.com") {
 		t.Fatalf("expected bob active in cached statusline after Stop, got:\n%s", cachedAfterStop)
+	}
+
+	rendered, err := RefreshAndRenderStatusLine(ctx, st, nil, now)
+	if err != nil {
+		t.Fatalf("RefreshAndRenderStatusLine() error = %v", err)
+	}
+	if !strings.Contains(rendered, "* bob@example.com") {
+		t.Fatalf("expected bob active in RefreshAndRenderStatusLine output, got:\n%s", rendered)
 	}
 
 	if err := InstallStatusLine(paths, `C:\bin\multi-anti.exe`); err != nil {

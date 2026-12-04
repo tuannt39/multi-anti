@@ -245,9 +245,13 @@ func (h *Handler) HandleSessionStart(ctx context.Context, stdin []byte) ([]byte,
 		md = fmt.Sprintf("**multi-anti** active: none selected | ready: %d/%d", readyCount, len(state.Accounts))
 	}
 
-	h.writeStatusLineCacheBestEffort(state, activeKey, StatusLineInput{
+	renderedTable := sanitizeMultiLine(h.renderStatusLine(state, activeKey, StatusLineInput{
 		Model: &StatusLineModel{ID: input.ModelName},
-	}, now)
+	}, now))
+	_ = writeStatusLineCacheFile(paths.StatusLineCacheFile(), renderedTable)
+	if renderedTable != "" {
+		md = md + "\n\n```text\n" + renderedTable + "\n```"
+	}
 
 	out := SessionStartOutput{
 		InjectSteps: []SessionStartStep{
@@ -462,8 +466,15 @@ func (h *Handler) HandleStatusLine(ctx context.Context, stdin []byte) (string, e
 
 // RefreshStatusLineCache loads state from st and atomically updates the pre-rendered status line cache file.
 func RefreshStatusLineCache(ctx context.Context, st store.Store, sel selector.Selector, now time.Time) error {
+	_, err := RefreshAndRenderStatusLine(ctx, st, sel, now)
+	return err
+}
+
+// RefreshAndRenderStatusLine loads state from st, atomically updates the pre-rendered status line cache file,
+// and returns the rendered compact status line text.
+func RefreshAndRenderStatusLine(ctx context.Context, st store.Store, sel selector.Selector, now time.Time) (string, error) {
 	if st == nil {
-		return nil
+		return "", nil
 	}
 	h := NewHandler(HandlerConfig{
 		Store:    st,
@@ -474,17 +485,20 @@ func RefreshStatusLineCache(ctx context.Context, st store.Store, sel selector.Se
 	defer cancel()
 	state, err := st.Load(storeCtx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	paths := st.Paths()
 	activeKey := resolveActiveAccountKey(paths, state)
 	if isFileAuthSyncActive() && activeKey == "" {
 		if _, statErr := os.Stat(paths.NativeAgyTokenPath()); os.IsNotExist(statErr) {
-			return writeStatusLineCacheFile(paths.StatusLineCacheFile(), "")
+			return "", writeStatusLineCacheFile(paths.StatusLineCacheFile(), "")
 		}
 	}
 	rendered := sanitizeMultiLine(h.renderStatusLine(state, activeKey, StatusLineInput{}, h.currentTime()))
-	return writeStatusLineCacheFile(paths.StatusLineCacheFile(), rendered)
+	if err := writeStatusLineCacheFile(paths.StatusLineCacheFile(), rendered); err != nil {
+		return rendered, err
+	}
+	return rendered, nil
 }
 
 func (h *Handler) writeStatusLineCacheBestEffort(state domain.StoreState, activeKey domain.AccountKey, input StatusLineInput, now time.Time) {

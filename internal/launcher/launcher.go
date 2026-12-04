@@ -149,7 +149,7 @@ func Run(
 			pending = nil
 		}
 
-		_ = hook.RefreshStatusLineCache(ctx, st, sel, now)
+		renderedStatus, _ := hook.RefreshAndRenderStatusLine(ctx, st, sel, now)
 
 		cmd := exec.CommandContext(ctx, binary, args...)
 		cmd.Env = mergeEnv(mergeEnv(prepared.Env, []string{"MULTI_ANTI_RUN_ID=" + runID}), opts.ExtraEnv)
@@ -183,6 +183,9 @@ func Run(
 				cmd.Stderr = opts.Stderr
 			} else {
 				cmd.Stderr = os.Stderr
+			}
+			if renderedStatus != "" {
+				fmt.Fprintln(cmd.Stderr, renderedStatus)
 			}
 		}
 

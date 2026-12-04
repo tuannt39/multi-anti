@@ -5,14 +5,14 @@
       {
         "type": "command",
         "command": "multi-anti hook session-start",
-        "timeout": 10
+        "timeout": 25
       }
     ],
     "Stop": [
       {
         "type": "command",
         "command": "multi-anti hook stop",
-        "timeout": 15
+        "timeout": 25
       }
     ]
   }

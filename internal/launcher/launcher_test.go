@@ -771,6 +771,9 @@ func main() {
 		if !strings.Contains(stdout.String(), "headless success on acct2@example.com") {
 			t.Fatalf("stdout missing success output: %q", stdout.String())
 		}
+		if strings.Contains(stderr.String(), "GEMINI 5h/wk") {
+			t.Fatalf("headless stderr unexpectedly contained statusline table: %q", stderr.String())
+		}
 
 		stAfter, err := st.Load(ctx)
 		if err != nil {
@@ -937,6 +940,9 @@ func main() {
 		}
 		if !strings.Contains(stdout.String(), "clean relaunch ok on bob@example.com") {
 			t.Fatalf("stdout = %q", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "GEMINI 5h/wk") || !strings.Contains(stderr.String(), "* alice@example.com") {
+			t.Fatalf("interactive stderr missing statusline table: %q", stderr.String())
 		}
 		lines := strings.Split(strings.TrimSpace(string(mustReadFile(t, logPath))), "\n")
 		if len(lines) != 2 || !strings.Contains(lines[1], "--conversation conv-clean-88") {
