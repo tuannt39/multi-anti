@@ -147,7 +147,7 @@ func sessionStartStoreContext(ctx context.Context) (context.Context, context.Can
 	return context.WithTimeout(store.WithNoSync(ctx), sessionStartStoreBudget)
 }
 
-// HandleSessionStart returns user-facing status markdown for the active account without bloating model context.
+// HandleSessionStart returns a concise user-facing systemMessage for the active account without metadata.
 func (h *Handler) HandleSessionStart(ctx context.Context, stdin []byte) ([]byte, error) {
 	var input HookInput
 	_ = parseJSONTolerant(stdin, &input)
@@ -172,6 +172,9 @@ func (h *Handler) HandleSessionStart(ctx context.Context, stdin []byte) ([]byte,
 	state, err := h.store.Load(loadCtx)
 	loadCancel()
 	if err != nil || len(state.Accounts) == 0 {
+		if err == nil && len(state.Accounts) == 0 {
+			_ = writeStatusLineCacheFile(h.store.Paths().StatusLineCacheFile(), "")
+		}
 		return marshalJSONLine(SessionStartOutput{})
 	}
 
@@ -242,14 +245,15 @@ func (h *Handler) HandleSessionStart(ctx context.Context, stdin []byte) ([]byte,
 		md = fmt.Sprintf("**multi-anti** active: none selected | ready: %d/%d", readyCount, len(state.Accounts))
 	}
 
+	h.writeStatusLineCacheBestEffort(state, activeKey, StatusLineInput{
+		Model: &StatusLineModel{ID: input.ModelName},
+	}, now)
+
 	out := SessionStartOutput{
 		InjectSteps: []SessionStartStep{
 			{
 				SystemMessage: &SessionStartSystemMessage{
-					SystemMessage: "",
-					Metadata: map[string]any{
-						"user_markdown": md,
-					},
+					SystemMessage: md,
 				},
 			},
 		},
@@ -275,6 +279,9 @@ func (h *Handler) HandleStop(ctx context.Context, stdin []byte) ([]byte, error) 
 
 	trigger, retryDur, errSnippet := detectStopSwitchError(input)
 	if trigger == stopTriggerNone || h.store == nil {
+		if h.store != nil {
+			_ = RefreshStatusLineCache(ctx, h.store, h.selector, h.currentTime())
+		}
 		return marshalStopAllow("")
 	}
 
@@ -340,15 +347,17 @@ func (h *Handler) HandleStop(ctx context.Context, stdin []byte) ([]byte, error) 
 	}
 
 	if decision.Outcome != domain.OutcomeSwitched || decision.ToKey == "" {
+		_ = RefreshStatusLineCache(ctx, h.store, h.selector, now)
 		return marshalStopAllow(formatNoneReadyReason(decision, now))
 	}
 
 	targetAcc, encoded, finalDecision, ok := h.prepareStopSwitchTarget(ctx, currentKey, input.ModelName, decision, now)
 	if !ok {
+		_ = RefreshStatusLineCache(ctx, h.store, h.selector, now)
 		return marshalStopAllow(formatNoneReadyReason(finalDecision, now))
 	}
 
-	_, err = h.store.Update(ctx, func(s *domain.StoreState) error {
+	updatedState, err := h.store.Update(ctx, func(s *domain.StoreState) error {
 		target, exists := s.Accounts[targetAcc.Key]
 		if !exists {
 			return fmt.Errorf("target account %q missing", targetAcc.Key)
@@ -377,6 +386,10 @@ func (h *Handler) HandleStop(ctx context.Context, stdin []byte) ([]byte, error) 
 		return marshalStopAllow("")
 	}
 
+	h.writeStatusLineCacheBestEffort(updatedState, targetAcc.Key, StatusLineInput{
+		Model: &StatusLineModel{ID: input.ModelName},
+	}, now)
+
 	signalReason := finalDecision.Reason
 	if trigger == stopTriggerAuth {
 		signalReason = "auth expired: " + signalReason
@@ -402,6 +415,9 @@ func (h *Handler) HandleStatusLine(ctx context.Context, stdin []byte) (string, e
 			clearCtx, cancel := statusLineStoreContext(ctx)
 			_, _ = quota.ClearActiveKeyIfLoggedOut(clearCtx, h.store, h.store.Paths().NativeAgyTokenPath(), "")
 			cancel()
+		}
+		if h.store != nil {
+			_ = writeStatusLineCacheFile(h.store.Paths().StatusLineCacheFile(), "")
 		}
 		return "", nil
 	}
@@ -439,7 +455,57 @@ func (h *Handler) HandleStatusLine(ctx context.Context, stdin []byte) (string, e
 		}
 	}
 
-	return sanitizeMultiLine(h.renderStatusLine(state, activeKey, input, now)), nil
+	rendered := sanitizeMultiLine(h.renderStatusLine(state, activeKey, input, now))
+	_ = writeStatusLineCacheFile(paths.StatusLineCacheFile(), rendered)
+	return rendered, nil
+}
+
+// RefreshStatusLineCache loads state from st and atomically updates the pre-rendered status line cache file.
+func RefreshStatusLineCache(ctx context.Context, st store.Store, sel selector.Selector, now time.Time) error {
+	if st == nil {
+		return nil
+	}
+	h := NewHandler(HandlerConfig{
+		Store:    st,
+		Selector: sel,
+		Now:      func() time.Time { return now },
+	})
+	storeCtx, cancel := statusLineStoreContext(ctx)
+	defer cancel()
+	state, err := st.Load(storeCtx)
+	if err != nil {
+		return err
+	}
+	paths := st.Paths()
+	activeKey := resolveActiveAccountKey(paths, state)
+	if isFileAuthSyncActive() && activeKey == "" {
+		if _, statErr := os.Stat(paths.NativeAgyTokenPath()); os.IsNotExist(statErr) {
+			return writeStatusLineCacheFile(paths.StatusLineCacheFile(), "")
+		}
+	}
+	rendered := sanitizeMultiLine(h.renderStatusLine(state, activeKey, StatusLineInput{}, h.currentTime()))
+	return writeStatusLineCacheFile(paths.StatusLineCacheFile(), rendered)
+}
+
+func (h *Handler) writeStatusLineCacheBestEffort(state domain.StoreState, activeKey domain.AccountKey, input StatusLineInput, now time.Time) {
+	if h.store == nil {
+		return
+	}
+	rendered := sanitizeMultiLine(h.renderStatusLine(state, activeKey, input, now))
+	_ = writeStatusLineCacheFile(h.store.Paths().StatusLineCacheFile(), rendered)
+}
+
+func writeStatusLineCacheFile(cachePath, content string) error {
+	if strings.TrimSpace(cachePath) == "" {
+		return nil
+	}
+	if strings.TrimSpace(content) == "" {
+		if err := os.Remove(cachePath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	return platform.WriteFileAtomicNoSync(cachePath, []byte(content+"\n"), false)
 }
 
 func shouldRefreshOnSessionStart(now time.Time) bool {

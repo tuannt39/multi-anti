@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -123,7 +124,7 @@ func TestHandleSessionStart(t *testing.T) {
 		}
 	})
 
-	t.Run("configured store emits user_markdown with empty systemMessage and no secrets", func(t *testing.T) {
+	t.Run("configured store emits systemMessage without metadata and no secrets", func(t *testing.T) {
 		paths, st := setupIsolatedHookEnv(t)
 		a := makeHookAccount("alice@example.com", 0.72, "secret-alice-access", "secret-alice-refresh", now.Add(time.Hour))
 		b := makeHookAccount("bob@example.com", 0.90, "secret-bob-access", "secret-bob-refresh", now.Add(time.Hour))
@@ -152,12 +153,11 @@ func TestHandleSessionStart(t *testing.T) {
 			t.Fatalf("unexpected injectSteps: %+v", parsed.InjectSteps)
 		}
 		sm := parsed.InjectSteps[0].SystemMessage
-		if sm.SystemMessage != "" {
-			t.Fatalf("systemMessage = %q, want empty string", sm.SystemMessage)
+		if len(sm.Metadata) != 0 || strings.Contains(string(out), `"metadata"`) {
+			t.Fatalf("unexpected metadata in session-start output: %s", out)
 		}
-		md, _ := sm.Metadata["user_markdown"].(string)
-		if !strings.Contains(md, "alice@example.com") || !strings.Contains(md, "72%") || !strings.Contains(md, "2/2") {
-			t.Fatalf("unexpected user_markdown: %q", md)
+		if !strings.Contains(sm.SystemMessage, "alice@example.com") || !strings.Contains(sm.SystemMessage, "72%") || !strings.Contains(sm.SystemMessage, "2/2") {
+			t.Fatalf("unexpected systemMessage: %q", sm.SystemMessage)
 		}
 		if strings.Contains(string(out), "secret-") {
 			t.Fatalf("output leaked token secret: %s", out)
@@ -281,9 +281,15 @@ func TestHandleSessionStart(t *testing.T) {
 		if err := json.Unmarshal(out, &parsed); err != nil {
 			t.Fatalf("json.Unmarshal() error = %v; raw=%s", err, out)
 		}
-		md, _ := parsed.InjectSteps[0].SystemMessage.Metadata["user_markdown"].(string)
-		if !strings.Contains(md, "cooldown 15m") || !strings.Contains(md, "42% remaining, resets in 4h47m") {
-			t.Fatalf("unexpected user_markdown with cooldown/reset: %q", md)
+		if len(parsed.InjectSteps) != 1 || parsed.InjectSteps[0].SystemMessage == nil {
+			t.Fatalf("unexpected injectSteps: %+v", parsed.InjectSteps)
+		}
+		sm := parsed.InjectSteps[0].SystemMessage
+		if len(sm.Metadata) != 0 {
+			t.Fatalf("unexpected metadata in session-start output: %+v", sm.Metadata)
+		}
+		if !strings.Contains(sm.SystemMessage, "cooldown 15m") || !strings.Contains(sm.SystemMessage, "42% remaining, resets in 4h47m") {
+			t.Fatalf("unexpected systemMessage with cooldown/reset: %q", sm.SystemMessage)
 		}
 	})
 }
@@ -1422,8 +1428,9 @@ func TestInstallerPluginAndStatusLine(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !st.StatusLineEnabled || st.StatusLineCommand != "/opt/bin/multi-anti statusline" {
-			t.Fatalf("unexpected statusLine status: %+v", st)
+		wantCmd := statusLineCommandForOS(runtime.GOOS, "/opt/bin/multi-anti", paths.StatusLineCacheFile())
+		if !st.StatusLineEnabled || st.StatusLineCommand != wantCmd {
+			t.Fatalf("unexpected statusLine status: %+v (want %q)", st, wantCmd)
 		}
 
 		if err := UninstallStatusLine(paths); err != nil {
@@ -1468,6 +1475,21 @@ func TestInstallerPluginAndStatusLine(t *testing.T) {
 		}
 		if decodedHandler.Command != winQuoted {
 			t.Fatalf("decoded JSON command = %q, want %q", decodedHandler.Command, winQuoted)
+		}
+		if got := statusLineCommandForOS("linux", "/opt/bin/multi-anti", "/tmp/multi-anti-statusline.txt"); got != "/opt/bin/multi-anti statusline" {
+			t.Fatalf("linux statusLine command = %q", got)
+		}
+		winStatusCmd := statusLineCommandForOS("windows", `C:\bin\multi-anti.exe`, `C:\Users\runner\AppData\Local\multi-anti\multi-anti-statusline.txt`)
+		wantWinStatusCmd := `if exist "C:\Users\runner\AppData\Local\multi-anti\multi-anti-statusline.txt" type "C:\Users\runner\AppData\Local\multi-anti\multi-anti-statusline.txt"`
+		if winStatusCmd != wantWinStatusCmd {
+			t.Fatalf("windows statusLine command = %q, want %q", winStatusCmd, wantWinStatusCmd)
+		}
+		rawCfg, err := json.Marshal(statusLineConfig{Type: "command", Command: winStatusCmd, StackWithDefault: true})
+		if err != nil {
+			t.Fatalf("marshal statusLineConfig error = %v", err)
+		}
+		if !isMultiAntiStatusLine(rawCfg) {
+			t.Fatalf("expected isMultiAntiStatusLine=true for %s", rawCfg)
 		}
 	})
 }
@@ -1833,7 +1855,7 @@ func TestHandleSessionStartRefreshesAllAccounts(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 2, 8, 30, 0, 0, time.UTC)
 
-	t.Run("refreshes all non-disabled accounts and updates user_markdown", func(t *testing.T) {
+	t.Run("refreshes all non-disabled accounts and updates systemMessage", func(t *testing.T) {
 		paths, st := setupIsolatedHookEnv(t)
 		a := makeHookAccount("alice@example.com", 0.40, "tok-alice", "ref-alice", now.Add(time.Hour))
 		b := makeHookAccount("bob@example.com", 0.30, "tok-bob", "ref-bob", now.Add(time.Hour))
@@ -2226,4 +2248,65 @@ func TestHandleStatusLineSyncsPlanTier(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestStatusLineCacheLifecycle(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 4, 8, 30, 0, 0, time.UTC)
+	paths, st := setupIsolatedHookEnv(t)
+
+	a := makeHookAccount("alice@example.com", 0.50, "tok-a", "ref-a", now.Add(time.Hour))
+	b := makeHookAccount("bob@example.com", 0.90, "tok-b", "ref-b", now.Add(time.Hour))
+	writeNativeToken(t, paths, a)
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = a.Key
+		s.Accounts[a.Key] = a
+		s.Accounts[b.Key] = b
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+	if _, err := h.HandleSessionStart(ctx, []byte(`{"conversationId":"conv-cache","modelName":"gemini-2.5-pro"}`)); err != nil {
+		t.Fatalf("HandleSessionStart() error = %v", err)
+	}
+
+	cachePath := paths.StatusLineCacheFile()
+	cachedBytes, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) after SessionStart error = %v", cachePath, err)
+	}
+	cached := string(cachedBytes)
+	if !strings.Contains(cached, "* alice@example.com") || !strings.Contains(cached, "bob@example.com") {
+		t.Fatalf("unexpected cached statusline after SessionStart:\n%s", cached)
+	}
+
+	stopIn, _ := json.Marshal(HookInput{
+		ConversationID:    "conv-cache",
+		ModelName:         "gemini-2.5-pro",
+		TerminationReason: "ERROR",
+		Error:             "429 RESOURCE_EXHAUSTED",
+	})
+	if _, err := h.HandleStop(ctx, stopIn); err != nil {
+		t.Fatalf("HandleStop() error = %v", err)
+	}
+
+	cachedAfterStop, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) after Stop error = %v", cachePath, err)
+	}
+	if !strings.Contains(string(cachedAfterStop), "* bob@example.com") {
+		t.Fatalf("expected bob active in cached statusline after Stop, got:\n%s", cachedAfterStop)
+	}
+
+	if err := InstallStatusLine(paths, `C:\bin\multi-anti.exe`); err != nil {
+		t.Fatalf("InstallStatusLine() error = %v", err)
+	}
+	if err := UninstallStatusLine(paths); err != nil {
+		t.Fatalf("UninstallStatusLine() error = %v", err)
+	}
+	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+		t.Fatalf("expected statusline cache %q removed on UninstallStatusLine, err=%v", cachePath, err)
+	}
 }

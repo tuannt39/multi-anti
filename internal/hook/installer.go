@@ -175,7 +175,7 @@ func InstallStatusLine(paths platform.Paths, binaryCmd string) error {
 	}
 	sl := statusLineConfig{
 		Type:             "command",
-		Command:          quoteCommand(bin, "statusline"),
+		Command:          statusLineCommandForOS(runtime.GOOS, bin, paths.StatusLineCacheFile()),
 		StackWithDefault: true,
 	}
 	slBytes, err := json.Marshal(sl)
@@ -209,20 +209,27 @@ func UninstallStatusLine(paths platform.Paths) error {
 		if err := os.Remove(bakPath); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("remove statusLine backup %q: %w", bakPath, err)
 		}
+		_ = os.Remove(paths.StatusLineCacheFile())
 		return nil
 	case !os.IsNotExist(bakErr):
 		return fmt.Errorf("read statusLine backup %q: %w", bakPath, bakErr)
 	}
 
 	if !exists {
+		_ = os.Remove(paths.StatusLineCacheFile())
 		return nil
 	}
 	existingRaw, hasExisting := doc["statusLine"]
 	if !hasExisting || !isMultiAntiStatusLine(existingRaw) {
+		_ = os.Remove(paths.StatusLineCacheFile())
 		return nil
 	}
 	delete(doc, "statusLine")
-	return writeJSONObjectAtomic(settingsPath, doc)
+	if err := writeJSONObjectAtomic(settingsPath, doc); err != nil {
+		return err
+	}
+	_ = os.Remove(paths.StatusLineCacheFile())
+	return nil
 }
 
 func rewriteHooksCommands(raw []byte, binaryCmd string) ([]byte, error) {
@@ -267,6 +274,14 @@ func quoteCommandForOS(goos, bin, subArgs string) string {
 		return quotedBin + " " + sub
 	}
 	return quotedBin
+}
+
+func statusLineCommandForOS(goos, binaryCmd, cachePath string) string {
+	if goos == "windows" && strings.TrimSpace(cachePath) != "" {
+		clean := filepath.Clean(strings.TrimSpace(cachePath))
+		return fmt.Sprintf(`if exist "%s" type "%s"`, clean, clean)
+	}
+	return quoteCommandForOS(goos, binaryCmd, "statusline")
 }
 
 func quoteArgForOS(goos, arg string) string {

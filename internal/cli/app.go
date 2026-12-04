@@ -171,35 +171,37 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	cmd := strings.TrimSpace(args[0])
 	rest := args[1:]
 
+	var code int
+	refreshCache := false
 	switch cmd {
 	case "help", "-h", "--help":
 		return a.cmdHelp(rest)
 	case "version", "-v", "--version":
 		return a.cmdVersion(rest)
 	case "login":
-		return a.cmdLogin(ctx, rest)
+		code, refreshCache = a.cmdLogin(ctx, rest), true
 	case "import":
-		return a.cmdImport(ctx, rest)
+		code, refreshCache = a.cmdImport(ctx, rest), true
 	case "accounts", "list", "ls":
-		return a.cmdAccounts(ctx, rest)
+		code, refreshCache = a.cmdAccounts(ctx, rest), true
 	case "quota", "usage", "status":
-		return a.cmdQuota(ctx, rest)
+		code, refreshCache = a.cmdQuota(ctx, rest), true
 	case "switch":
-		return a.cmdSwitch(ctx, rest, false)
+		code, refreshCache = a.cmdSwitch(ctx, rest, false), true
 	case "next":
-		return a.cmdSwitch(ctx, rest, true)
+		code, refreshCache = a.cmdSwitch(ctx, rest, true), true
 	case "run", "agy":
-		return a.cmdRun(ctx, rest)
+		code, refreshCache = a.cmdRun(ctx, rest), true
 	case "policy":
-		return a.cmdPolicy(ctx, rest)
+		code, refreshCache = a.cmdPolicy(ctx, rest), true
 	case "enable":
-		return a.cmdSetHealth(ctx, "enable", rest)
+		code, refreshCache = a.cmdSetHealth(ctx, "enable", rest), true
 	case "disable":
-		return a.cmdSetHealth(ctx, "disable", rest)
+		code, refreshCache = a.cmdSetHealth(ctx, "disable", rest), true
 	case "priority":
-		return a.cmdPriority(ctx, rest)
+		code, refreshCache = a.cmdPriority(ctx, rest), true
 	case "remove", "rm":
-		return a.cmdRemove(ctx, rest)
+		code, refreshCache = a.cmdRemove(ctx, rest), true
 	case "plugin":
 		return a.cmdPlugin(ctx, rest)
 	case "statusline":
@@ -214,6 +216,10 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		fmt.Fprintf(a.stderr, "unknown command %q\nRun 'multi-anti help' for usage.\n", cmd)
 		return 2
 	}
+	if refreshCache && code == 0 && !hasHelpFlag(rest) && a.store != nil {
+		_ = hook.RefreshStatusLineCache(ctx, a.store, a.selector, a.currentTime())
+	}
+	return code
 }
 
 func (a *App) currentTime() time.Time {
@@ -2169,6 +2175,9 @@ func (a *App) cmdPlugin(ctx context.Context, args []string) int {
 			if err := hook.InstallStatusLine(paths, binCmd); err != nil {
 				return a.fail(err)
 			}
+			if st, _, stErr := a.ensureStore(); stErr == nil {
+				_ = hook.RefreshStatusLineCache(ctx, st, a.selector, a.currentTime())
+			}
 		}
 	case "uninstall":
 		if err := hook.UninstallPlugin(paths); err != nil {
@@ -2236,6 +2245,9 @@ func (a *App) cmdStatusLine(ctx context.Context, args []string) int {
 		}
 		if err := hook.InstallStatusLine(paths, binCmd); err != nil {
 			return a.fail(err)
+		}
+		if st, _, stErr := a.ensureStore(); stErr == nil {
+			_ = hook.RefreshStatusLineCache(ctx, st, a.selector, a.currentTime())
 		}
 		fmt.Fprintln(a.stdout, "Configured agy statusLine for multi-anti")
 		return 0
@@ -2438,7 +2450,7 @@ func checkAgyBinary(ctx context.Context, bin string) (resolvedPath, version stri
 		}
 	}
 
-	verCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	verCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	out, verErr := exec.CommandContext(verCtx, resolved, "--version").CombinedOutput()
 	verText := sanitizeSingleLine(string(out))
@@ -2623,7 +2635,7 @@ func checkPluginInstall(ctx context.Context, agyPath string, st hook.PluginStatu
 		return checks
 	}
 
-	valCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	valCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	out, valErr := exec.CommandContext(valCtx, agyPath, "plugin", "validate", "--strict", "--json", st.PluginDir).CombinedOutput()
 	if valErr != nil {

@@ -72,5 +72,7 @@ boilerplate paragraphs.
 4. `multi-anti statusline` renders a compact multi-line table with all managed
    accounts (`*` active, `>` next, standby, cooldown), `GEMINI 5h/wk` and
    `CLAUDE/GPT 5h/wk` remaining percentages with active reset countdowns
-   (`83%(1h52m)/94%(6d20h)`), and status.
+   (`83%(1h52m)/94%(6d20h)`), and status. On Windows, `statusLine` reads
+   `<data_dir>\multi-anti-statusline.txt` via `cmd.exe` built-in `type`,
+   kept fresh by `SessionStart`, `Stop`, and state-updating CLI commands.
 5. Running `agy` with `SSH_TTY=multi-anti` (such as `alias agy='SSH_TTY=multi-anti agy'`, or `$env:SSH_TTY = "multi-anti"` in PowerShell) or via `multi-anti run` automatically syncs `/login` (enrolls new accounts or refreshes credentials and sets `active_key`) and `/logout` (hides the status line and clears `active_key` while keeping managed accounts in `state.json`). Default `highest_remaining` policy with `target_pool=all` scores each account by its lowest pool (`gemini`, `3p`) and re-selects the highest-quota eligible account on `multi-anti run`; use `multi-anti run --account <key>` (never a bare email positional arg), `--pool <pool>` / `multi-anti policy --pool <pool>` when another pool is at `0%`, or `multi-anti policy --mode fill_first` when an eligible account is simply outranked.

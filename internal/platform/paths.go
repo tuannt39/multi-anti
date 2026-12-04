@@ -93,6 +93,13 @@ func (p Paths) StateFile() string { return filepath.Join(p.dataDir, "state.json"
 // StateLockFile returns the advisory lock file path serializing state.json updates.
 func (p Paths) StateLockFile() string { return filepath.Join(p.dataDir, "state.lock") }
 
+// StatusLineCacheFile returns the path to the pre-rendered status line cache file.
+// Its filename includes both "multi-anti" and "statusline" so statusLine detection remains unambiguous
+// even when MULTI_ANTI_HOME points to a custom directory.
+func (p Paths) StatusLineCacheFile() string {
+	return filepath.Join(p.dataDir, "multi-anti-statusline.txt")
+}
+
 // RefreshLockFile returns the lock file path serializing token refresh operations.
 func (p Paths) RefreshLockFile() string { return filepath.Join(p.dataDir, "refresh.lock") }
 

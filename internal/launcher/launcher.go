@@ -149,6 +149,8 @@ func Run(
 			pending = nil
 		}
 
+		_ = hook.RefreshStatusLineCache(ctx, st, sel, now)
+
 		cmd := exec.CommandContext(ctx, binary, args...)
 		cmd.Env = mergeEnv(mergeEnv(prepared.Env, []string{"MULTI_ANTI_RUN_ID=" + runID}), opts.ExtraEnv)
 
