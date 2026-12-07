@@ -2383,3 +2383,154 @@ func TestWindowsStatusLineCommandRunsUnderExecCmd(t *testing.T) {
 		})
 	}
 }
+
+func TestHandleStatusLineDoesNotTouchCacheFile(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 8, 0, 20, 0, 0, time.UTC)
+
+	paths, st := setupIsolatedHookEnv(t)
+	a := makeHookAccount("alice@example.com", 0.70, "tok-a", "ref-a", now.Add(time.Hour))
+	b := makeHookAccount("bob@example.com", 0.90, "tok-b", "ref-b", now.Add(time.Hour))
+	writeNativeToken(t, paths, a)
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = a.Key
+		s.Accounts[a.Key] = a
+		s.Accounts[b.Key] = b
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+	cachePath := paths.StatusLineCacheFile()
+	signedInPayload := []byte(`{"email":"alice@example.com","plan_tier":"g1-pro-tier"}`)
+
+	if out, err := h.HandleStatusLine(ctx, signedInPayload); err != nil || !strings.Contains(out, "alice@example.com") {
+		t.Fatalf("HandleStatusLine(signedIn) out=%q err=%v", out, err)
+	}
+	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+		t.Fatalf("expected cache file %q absent after signed-in HandleStatusLine, err=%v", cachePath, err)
+	}
+
+	if out, err := h.HandleStatusLine(ctx, []byte(`{}`)); err != nil || out != "" {
+		t.Fatalf("HandleStatusLine({}) out=%q err=%v", out, err)
+	}
+	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+		t.Fatalf("expected cache file %q absent after signed-out HandleStatusLine, err=%v", cachePath, err)
+	}
+
+	const sentinel = "sentinel-cache\n"
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cachePath, []byte(sentinel), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	beforeInfo, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if out, err := h.HandleStatusLine(ctx, signedInPayload); err != nil || !strings.Contains(out, "alice@example.com") {
+		t.Fatalf("HandleStatusLine(signedIn) with sentinel out=%q err=%v", out, err)
+	}
+	if out, err := h.HandleStatusLine(ctx, []byte(`{}`)); err != nil || out != "" {
+		t.Fatalf("HandleStatusLine({}) with sentinel out=%q err=%v", out, err)
+	}
+
+	afterInfo, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) after HandleStatusLine error = %v", cachePath, err)
+	}
+	if !os.SameFile(beforeInfo, afterInfo) {
+		t.Fatalf("HandleStatusLine replaced cache file inode (os.SameFile=false)")
+	}
+	gotBytes, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotBytes) != sentinel {
+		t.Fatalf("cache file content = %q, want %q", string(gotBytes), sentinel)
+	}
+}
+
+func TestRefreshStatusLineCacheSkipsUnchangedAndHonorsContext(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 8, 0, 20, 0, 0, time.UTC)
+	resetAt := now.Add(2 * time.Hour)
+
+	paths, st := setupIsolatedHookEnv(t)
+	a := makeHookAccount("alice@example.com", 0.70, "tok-a", "ref-a", now.Add(time.Hour))
+	a.Quota.Buckets[0].ResetAt = &resetAt
+	b := makeHookAccount("bob@example.com", 0.90, "tok-b", "ref-b", now.Add(time.Hour))
+	writeNativeToken(t, paths, a)
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = a.Key
+		s.Accounts[a.Key] = a
+		s.Accounts[b.Key] = b
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cachePath := paths.StatusLineCacheFile()
+	rendered, err := RefreshAndRenderStatusLine(ctx, st, nil, now)
+	if err != nil {
+		t.Fatalf("RefreshAndRenderStatusLine() error = %v", err)
+	}
+	if !strings.Contains(rendered, "* alice@example.com") {
+		t.Fatalf("unexpected rendered statusline:\n%s", rendered)
+	}
+	beforeInfo, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) after initial refresh error = %v", cachePath, err)
+	}
+
+	if _, err := RefreshAndRenderStatusLine(ctx, st, nil, now); err != nil {
+		t.Fatalf("second RefreshAndRenderStatusLine() error = %v", err)
+	}
+	sameInfo, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(beforeInfo, sameInfo) {
+		t.Fatalf("second RefreshAndRenderStatusLine replaced cache file even though content was unchanged")
+	}
+
+	later := now.Add(2 * time.Minute)
+	laterRendered, err := RefreshAndRenderStatusLine(ctx, st, nil, later)
+	if err != nil {
+		t.Fatalf("RefreshAndRenderStatusLine(later) error = %v", err)
+	}
+	if laterRendered == rendered {
+		t.Fatalf("expected rendered statusline to change after countdown shift, still %q", laterRendered)
+	}
+	changedInfo, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(beforeInfo, changedInfo) {
+		t.Fatalf("expected RefreshAndRenderStatusLine(later) to replace cache file inode when content changed")
+	}
+	gotBytes, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(gotBytes), "1h58m") {
+		t.Fatalf("expected updated countdown 1h58m in cache file, got:\n%s", string(gotBytes))
+	}
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = RefreshAndRenderStatusLine(canceledCtx, st, nil, later.Add(time.Minute))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("RefreshAndRenderStatusLine(canceledCtx) error = %v, want context.Canceled", err)
+	}
+	afterCancelInfo, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(changedInfo, afterCancelInfo) {
+		t.Fatalf("canceled RefreshAndRenderStatusLine modified cache file inode")
+	}
+}

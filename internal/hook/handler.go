@@ -173,7 +173,9 @@ func (h *Handler) HandleSessionStart(ctx context.Context, stdin []byte) ([]byte,
 	loadCancel()
 	if err != nil || len(state.Accounts) == 0 {
 		if err == nil && len(state.Accounts) == 0 {
-			_ = writeStatusLineCacheFile(h.store.Paths().StatusLineCacheFile(), "")
+			cacheCtx, cacheCancel := statusLineStoreContext(ctx)
+			_ = writeStatusLineCacheFile(cacheCtx, h.store.Paths().StatusLineCacheFile(), "")
+			cacheCancel()
 		}
 		return marshalJSONLine(SessionStartOutput{})
 	}
@@ -248,7 +250,9 @@ func (h *Handler) HandleSessionStart(ctx context.Context, stdin []byte) ([]byte,
 	renderedTable := sanitizeMultiLine(h.renderStatusLine(state, activeKey, StatusLineInput{
 		Model: &StatusLineModel{ID: input.ModelName},
 	}, now))
-	_ = writeStatusLineCacheFile(paths.StatusLineCacheFile(), renderedTable)
+	cacheCtx, cacheCancel := statusLineStoreContext(ctx)
+	_ = writeStatusLineCacheFile(cacheCtx, paths.StatusLineCacheFile(), renderedTable)
+	cacheCancel()
 	if renderedTable != "" {
 		md = md + "\n\n```text\n" + renderedTable + "\n```"
 	}
@@ -390,7 +394,7 @@ func (h *Handler) HandleStop(ctx context.Context, stdin []byte) ([]byte, error) 
 		return marshalStopAllow("")
 	}
 
-	h.writeStatusLineCacheBestEffort(updatedState, targetAcc.Key, StatusLineInput{
+	h.writeStatusLineCacheBestEffort(ctx, updatedState, targetAcc.Key, StatusLineInput{
 		Model: &StatusLineModel{ID: input.ModelName},
 	}, now)
 
@@ -419,9 +423,6 @@ func (h *Handler) HandleStatusLine(ctx context.Context, stdin []byte) (string, e
 			clearCtx, cancel := statusLineStoreContext(ctx)
 			_, _ = quota.ClearActiveKeyIfLoggedOut(clearCtx, h.store, h.store.Paths().NativeAgyTokenPath(), "")
 			cancel()
-		}
-		if h.store != nil {
-			_ = writeStatusLineCacheFile(h.store.Paths().StatusLineCacheFile(), "")
 		}
 		return "", nil
 	}
@@ -459,9 +460,7 @@ func (h *Handler) HandleStatusLine(ctx context.Context, stdin []byte) (string, e
 		}
 	}
 
-	rendered := sanitizeMultiLine(h.renderStatusLine(state, activeKey, input, now))
-	_ = writeStatusLineCacheFile(paths.StatusLineCacheFile(), rendered)
-	return rendered, nil
+	return sanitizeMultiLine(h.renderStatusLine(state, activeKey, input, now)), nil
 }
 
 // RefreshStatusLineCache loads state from st and atomically updates the pre-rendered status line cache file.
@@ -491,27 +490,35 @@ func RefreshAndRenderStatusLine(ctx context.Context, st store.Store, sel selecto
 	activeKey := resolveActiveAccountKey(paths, state)
 	if isFileAuthSyncActive() && activeKey == "" {
 		if _, statErr := os.Stat(paths.NativeAgyTokenPath()); os.IsNotExist(statErr) {
-			return "", writeStatusLineCacheFile(paths.StatusLineCacheFile(), "")
+			return "", writeStatusLineCacheFile(storeCtx, paths.StatusLineCacheFile(), "")
 		}
 	}
 	rendered := sanitizeMultiLine(h.renderStatusLine(state, activeKey, StatusLineInput{}, h.currentTime()))
-	if err := writeStatusLineCacheFile(paths.StatusLineCacheFile(), rendered); err != nil {
+	if err := writeStatusLineCacheFile(storeCtx, paths.StatusLineCacheFile(), rendered); err != nil {
 		return rendered, err
 	}
 	return rendered, nil
 }
 
-func (h *Handler) writeStatusLineCacheBestEffort(state domain.StoreState, activeKey domain.AccountKey, input StatusLineInput, now time.Time) {
+func (h *Handler) writeStatusLineCacheBestEffort(ctx context.Context, state domain.StoreState, activeKey domain.AccountKey, input StatusLineInput, now time.Time) {
 	if h.store == nil {
 		return
 	}
 	rendered := sanitizeMultiLine(h.renderStatusLine(state, activeKey, input, now))
-	_ = writeStatusLineCacheFile(h.store.Paths().StatusLineCacheFile(), rendered)
+	cacheCtx, cacheCancel := statusLineStoreContext(ctx)
+	defer cacheCancel()
+	_ = writeStatusLineCacheFile(cacheCtx, h.store.Paths().StatusLineCacheFile(), rendered)
 }
 
-func writeStatusLineCacheFile(cachePath, content string) error {
+func writeStatusLineCacheFile(ctx context.Context, cachePath, content string) error {
 	if strings.TrimSpace(cachePath) == "" {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if strings.TrimSpace(content) == "" {
 		if err := os.Remove(cachePath); err != nil && !os.IsNotExist(err) {
@@ -519,7 +526,11 @@ func writeStatusLineCacheFile(cachePath, content string) error {
 		}
 		return nil
 	}
-	return platform.WriteFileAtomicNoSync(cachePath, []byte(content+"\n"), false)
+	desired := []byte(content + "\n")
+	if existing, err := platform.ReadFileAtomicContext(ctx, cachePath); err == nil && bytes.Equal(existing, desired) {
+		return nil
+	}
+	return platform.WriteFileAtomicNoSyncContext(ctx, cachePath, desired, false)
 }
 
 func shouldRefreshOnSessionStart(now time.Time) bool {

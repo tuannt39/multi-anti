@@ -837,7 +837,7 @@ func UpsertTokenFromFile(ctx context.Context, st store.Store, tokenPath string, 
 		now = now.UTC()
 	}
 
-	raw, err := os.ReadFile(tokenPath)
+	raw, err := platform.ReadFileAtomicContext(ctx, tokenPath)
 	if err != nil {
 		return "", false, nil
 	}
@@ -995,7 +995,7 @@ func SyncNativeTokenIfFresher(ctx context.Context, st store.Store, now time.Time
 		now = now.UTC()
 	}
 
-	raw, err := os.ReadFile(st.Paths().NativeAgyTokenPath())
+	raw, err := platform.ReadFileAtomicContext(ctx, st.Paths().NativeAgyTokenPath())
 	if err != nil {
 		return false, nil
 	}
