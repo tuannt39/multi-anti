@@ -17,6 +17,16 @@ const nativeBackupFilename = "native-antigravity-oauth-token.bak"
 // EnsureNativeBackup captures the pre-existing native agy OAuth token file once,
 // or records HadFile=false if none existed. Subsequent calls are idempotent.
 func (s *FileStore) EnsureNativeBackup(ctx context.Context) (domain.NativeBackupRecord, error) {
+	if state, err := s.readStateLocked(ctx); err == nil && state.NativeBackup != nil {
+		rec := *state.NativeBackup
+		if !rec.HadFile {
+			return rec, nil
+		}
+		if _, statErr := os.Stat(rec.BackupPath); statErr == nil {
+			return rec, nil
+		}
+	}
+
 	var record domain.NativeBackupRecord
 	err := platform.WithFileLock(ctx, s.paths.StateLockFile(), false, func() error {
 		state, readErr := s.readStateLocked(ctx)

@@ -26,11 +26,10 @@ import (
 )
 
 const (
-	headlessCaptureMaxBytes           = 64 * 1024
-	defaultSignalPollInterval         = 200 * time.Millisecond
-	defaultSignalGraceDelay           = 400 * time.Millisecond
-	defaultInteractiveRefreshInterval = 10 * time.Minute
-	interactiveRefreshTickBudget      = 30 * time.Second
+	headlessCaptureMaxBytes      = 64 * 1024
+	defaultSignalPollInterval    = 200 * time.Millisecond
+	defaultSignalGraceDelay      = 400 * time.Millisecond
+	defaultRelaunchRefreshBudget = 10 * time.Second
 )
 
 // RunOptions configures launching and managing an agy child process.
@@ -47,14 +46,11 @@ type RunOptions struct {
 	MaxSwitches        int
 	SignalPollInterval time.Duration
 	SignalGraceDelay   time.Duration
-	// RefreshInterval controls periodic background quota refreshes for all accounts during interactive runs.
-	// Zero defaults to 10 minutes; a negative value disables periodic background refresh.
-	RefreshInterval time.Duration
-	Stdin           io.Reader
-	Stdout          io.Writer
-	Stderr          io.Writer
-	ExtraEnv        []string
-	Now             func() time.Time
+	Stdin              io.Reader
+	Stdout             io.Writer
+	Stderr             io.Writer
+	ExtraEnv           []string
+	Now                func() time.Time
 }
 
 // RunResult summarizes the child exit code and any account switches executed during Run.
@@ -112,25 +108,53 @@ func Run(
 	nextAccount := opts.Account
 	switchesUsed := 0
 	var pending *pendingSwitch
+	relaunchFromStop := false
+	var relaunchPool domain.QuotaPool
+	pendingStopIdx := -1
 	var result RunResult
 
 	for {
 		now := nowFn().UTC()
-		prepared, err := prepareWithFallback(ctx, st, oauthClient, fetcher, sel, PrepareOptions{
-			Account:    nextAccount,
-			Model:      opts.Model,
-			TargetPool: opts.TargetPool,
-			Isolate:    opts.Isolate,
-			NoRefresh:  opts.NoRefresh,
-			Exclude:    excluded,
-			Now:        now,
-		}, nextAccount != opts.Account)
+		effectivePool := opts.TargetPool
+		if relaunchFromStop && effectivePool == "" && strings.TrimSpace(opts.Model) == "" && relaunchPool != "" {
+			effectivePool = relaunchPool
+		}
+		var refreshBudget time.Duration
+		if relaunchFromStop {
+			refreshBudget = defaultRelaunchRefreshBudget
+		}
+		prepared, err := PrepareLaunch(ctx, st, oauthClient, fetcher, sel, PrepareOptions{
+			Account:              nextAccount,
+			Model:                opts.Model,
+			TargetPool:           effectivePool,
+			Isolate:              opts.Isolate,
+			NoRefresh:            opts.NoRefresh,
+			FallbackOnIneligible: relaunchFromStop,
+			RefreshBudget:        refreshBudget,
+			Exclude:              excluded,
+			Now:                  now,
+		})
 		if err != nil {
 			result.ExitCode = 1
 			if prepared.Decision.Outcome != "" {
 				result.Decision = prepared.Decision
 			}
 			return result, err
+		}
+
+		if relaunchFromStop {
+			if pendingStopIdx >= 0 && pendingStopIdx < len(result.Switches) {
+				result.Switches[pendingStopIdx].ToKey = prepared.Account.Key
+				if prepared.Decision.Pool != "" {
+					result.Switches[pendingStopIdx].Pool = prepared.Decision.Pool
+				}
+				if prepared.Account.Key != nextAccount && prepared.Decision.Reason != "" {
+					result.Switches[pendingStopIdx].Reason = prepared.Decision.Reason
+				}
+			}
+			relaunchFromStop = false
+			relaunchPool = ""
+			pendingStopIdx = -1
 		}
 
 		result.LastAccount = prepared.Account.Key
@@ -147,7 +171,7 @@ func Run(
 				Trigger: pending.trigger,
 			}
 			result.Switches = append(result.Switches, entry)
-			_, _ = st.Update(ctx, func(s *domain.StoreState) error {
+			_, _ = st.Update(store.WithNoSync(ctx), func(s *domain.StoreState) error {
 				s.LastSwitch = &entry
 				return nil
 			})
@@ -159,7 +183,7 @@ func Run(
 		cmd := exec.CommandContext(ctx, binary, args...)
 		cmd.Env = mergeEnv(mergeEnv(prepared.Env, []string{"MULTI_ANTI_RUN_ID=" + runID}), opts.ExtraEnv)
 
-		var capBuf *cappedTailBuffer
+		var stdoutBuf, stderrBuf *cappedTailBuffer
 		if headless {
 			stdout := opts.Stdout
 			if stdout == nil {
@@ -169,10 +193,11 @@ func Run(
 			if stderr == nil {
 				stderr = os.Stderr
 			}
-			capBuf = newCappedTailBuffer(headlessCaptureMaxBytes)
+			stdoutBuf = newCappedTailBuffer(headlessCaptureMaxBytes)
+			stderrBuf = newCappedTailBuffer(headlessCaptureMaxBytes)
 			cmd.Stdin = opts.Stdin
-			cmd.Stdout = io.MultiWriter(stdout, capBuf)
-			cmd.Stderr = io.MultiWriter(stderr, capBuf)
+			cmd.Stdout = io.MultiWriter(stdout, stdoutBuf)
+			cmd.Stderr = io.MultiWriter(stderr, stderrBuf)
 		} else {
 			if opts.Stdin != nil {
 				cmd.Stdin = opts.Stdin
@@ -199,10 +224,6 @@ func Run(
 			hasLiveSig bool
 			runErr     error
 		)
-		stopBgRefresh := func() {}
-		if !headless {
-			stopBgRefresh = startInteractiveQuotaRefresher(ctx, st, oauthClient, fetcher, sel, opts, nowFn)
-		}
 		if !headless && opts.AutoRelaunch && switchesUsed < opts.MaxSwitches {
 			liveSig, hasLiveSig, runErr = runInteractiveWithSignalWatch(
 				ctx,
@@ -217,8 +238,7 @@ func Run(
 		} else {
 			runErr = cmd.Run()
 		}
-		stopBgRefresh()
-		syncSessionAuthAfterRun(ctx, st, prepared, nowFn().UTC())
+		syncSessionAuthAfterRun(store.WithNoSync(ctx), st, prepared, nowFn().UTC())
 
 		if ctx.Err() != nil {
 			result.ExitCode = 1
@@ -241,6 +261,9 @@ func Run(
 		if !headless {
 			if opts.AutoRelaunch && switchesUsed < opts.MaxSwitches && hasSignal && sig.ToKey != "" && sig.ToKey != prepared.Account.Key {
 				nextAccount, args, switchesUsed = recordStopHookSwitch(&result, excluded, prepared.Account.Key, sig, args, opts.Isolate, false, switchesUsed)
+				relaunchFromStop = true
+				relaunchPool = sig.Pool
+				pendingStopIdx = len(result.Switches) - 1
 				continue
 			}
 			return result, nil
@@ -252,10 +275,13 @@ func Run(
 
 		if hasSignal && sig.ToKey != "" && sig.ToKey != prepared.Account.Key {
 			nextAccount, args, switchesUsed = recordStopHookSwitch(&result, excluded, prepared.Account.Key, sig, args, opts.Isolate, true, switchesUsed)
+			relaunchFromStop = true
+			relaunchPool = sig.Pool
+			pendingStopIdx = len(result.Switches) - 1
 			continue
 		}
 
-		captured := capBuf.String()
+		captured := stderrBuf.String() + "\n" + stdoutBuf.String()
 		exhausted, retryDur := selector.IsQuotaExhaustedError(captured)
 		authExpired := !exhausted && selector.IsAuthExpiredError(captured)
 		if !exhausted && !authExpired {
@@ -265,10 +291,10 @@ func Run(
 		switchAt := nowFn().UTC()
 		reason := "headless quota exhausted"
 		if authExpired {
-			markHeadlessNeedsReauth(ctx, st, prepared.Account.Key, switchAt)
+			markHeadlessNeedsReauth(store.WithNoSync(ctx), st, prepared.Account.Key, switchAt)
 			reason = "headless auth/token expired"
 		} else {
-			markHeadlessCooldown(ctx, st, prepared.Account.Key, opts.TargetPool, opts.Model, retryDur, switchAt)
+			markHeadlessCooldown(store.WithNoSync(ctx), st, prepared.Account.Key, opts.TargetPool, opts.Model, retryDur, switchAt)
 		}
 		excluded[prepared.Account.Key] = true
 		nextAccount = ""
@@ -280,31 +306,6 @@ func Run(
 			at:      switchAt,
 		}
 	}
-}
-
-func prepareWithFallback(
-	ctx context.Context,
-	st store.Store,
-	oauthClient oauth.OAuthClient,
-	fetcher quota.QuotaFetcher,
-	sel selector.Selector,
-	opts PrepareOptions,
-	allowFallback bool,
-) (PreparedLaunch, error) {
-	prepared, err := PrepareLaunch(ctx, st, oauthClient, fetcher, sel, opts)
-	if err == nil || !allowFallback || opts.Account == "" || ctx.Err() != nil {
-		return prepared, err
-	}
-	excluded := make(map[domain.AccountKey]bool, len(opts.Exclude)+1)
-	for k, v := range opts.Exclude {
-		if v {
-			excluded[k] = true
-		}
-	}
-	excluded[opts.Account] = true
-	opts.Exclude = excluded
-	opts.Account = ""
-	return PrepareLaunch(ctx, st, oauthClient, fetcher, sel, opts)
 }
 
 func markHeadlessNeedsReauth(ctx context.Context, st store.Store, key domain.AccountKey, now time.Time) {
@@ -336,16 +337,7 @@ func markHeadlessCooldown(
 		var resetAt *time.Time
 		pool := targetPool
 		if pool == "" {
-			pool = s.Policy.TargetPool
-			if m := strings.TrimSpace(model); m != "" {
-				if acc.Quota != nil {
-					if inferred := acc.Quota.InferPoolForModel(m); inferred != domain.PoolOther {
-						pool = inferred
-					}
-				} else if inferred := domain.ClassifyPool(m); inferred != domain.PoolOther {
-					pool = inferred
-				}
-			}
+			pool = acc.ResolveTargetPool(s.Policy.TargetPool, model)
 		}
 		if retryDur != nil && *retryDur > 0 {
 			t := now.Add(*retryDur).UTC()
@@ -361,47 +353,6 @@ func markHeadlessCooldown(
 		s.Accounts[key] = acc
 		return nil
 	})
-}
-
-func startInteractiveQuotaRefresher(
-	ctx context.Context,
-	st store.Store,
-	oauthClient oauth.OAuthClient,
-	fetcher quota.QuotaFetcher,
-	sel selector.Selector,
-	opts RunOptions,
-	nowFn func() time.Time,
-) func() {
-	if opts.NoRefresh || fetcher == nil || opts.RefreshInterval < 0 {
-		return func() {}
-	}
-	interval := opts.RefreshInterval
-	if interval == 0 {
-		interval = defaultInteractiveRefreshInterval
-	}
-	bgCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-bgCtx.Done():
-				return
-			case <-ticker.C:
-				tickCtx, tickCancel := context.WithTimeout(store.WithNoSync(bgCtx), interactiveRefreshTickBudget)
-				now := nowFn().UTC()
-				_, _ = quota.RefreshAndFetchAll(tickCtx, st, oauthClient, fetcher, nil, quota.FetchOptions{Now: now})
-				_ = hook.RefreshStatusLineCache(tickCtx, st, sel, now)
-				tickCancel()
-			}
-		}
-	}()
-	return func() {
-		cancel()
-		<-done
-	}
 }
 
 func isHeadlessArgs(args []string) bool {
@@ -564,6 +515,7 @@ func recordStopHookSwitch(
 		Outcome: domain.OutcomeSwitched,
 		FromKey: fromKey,
 		ToKey:   sig.ToKey,
+		Pool:    sig.Pool,
 		Reason:  sig.Reason,
 		Trigger: "hook_stop",
 	})

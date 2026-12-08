@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1343,192 +1344,280 @@ func TestPrepareLaunchExplicitAccountRefreshesAllAccounts(t *testing.T) {
 	}
 }
 
-func TestInteractiveRunRefreshesAllAccountsPeriodically(t *testing.T) {
+func TestPrepareLaunchFallbackOnIneligibleAfterLiveRefresh(t *testing.T) {
 	ctx := context.Background()
-	now := time.Date(2026, 12, 4, 11, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)
+	_, paths, st := setupLauncherEnv(t)
 
-	waitBin := buildFakeAgyBinary(t, `package main
-
-import (
-	"os"
-	"strconv"
-	"time"
-)
-
-func main() {
-	if raw := os.Getenv("FAKE_SLEEP_MS"); raw != "" {
-		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
-			time.Sleep(time.Duration(ms) * time.Millisecond)
-		}
-		return
+	alice := makeLauncherAccount("alice@example.com", 0.0, "tok-alice", "ref-alice", now.Add(time.Hour))
+	bob := makeLauncherAccount("bob@example.com", 0.90, "tok-bob", "ref-bob", now.Add(time.Hour))
+	carol := makeLauncherAccount("carol@example.com", 0.80, "tok-carol", "ref-carol", now.Add(time.Hour))
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = bob.Key
+		s.Accounts[alice.Key] = alice
+		s.Accounts[bob.Key] = bob
+		s.Accounts[carol.Key] = carol
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
-	stopFile := os.Getenv("FAKE_STOP_FILE")
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(stopFile); err == nil {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+
+	var fetchCalls atomic.Int32
+	fetcher := &stubFetcher{
+		fetchFn: func(_ context.Context, token string, opts quota.FetchOptions) (domain.QuotaSnapshot, error) {
+			fetchCalls.Add(1)
+			rem := 0.0
+			if token == "tok-carol" {
+				rem = 0.80
+			}
+			return domain.QuotaSnapshot{
+				FetchedAt: opts.Now,
+				Source:    domain.QuotaSourceSummary,
+				Tier:      domain.TierPro,
+				Buckets: []domain.QuotaBucket{
+					{GroupID: "gemini-5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: rem},
+				},
+			}, nil
+		},
+	}
+
+	// Explicit user launch keeps bob even when exhausted.
+	strictPrepared, err := PrepareLaunch(ctx, st, &stubOAuth{}, fetcher, selector.NewDefaultSelector(), PrepareOptions{
+		Account:              bob.Key,
+		FallbackOnIneligible: false,
+		Now:                  now,
+	})
+	if err != nil {
+		t.Fatalf("PrepareLaunch(strict) error = %v", err)
+	}
+	if strictPrepared.Account.Key != bob.Key {
+		t.Fatalf("strict Account = %q, want %q", strictPrepared.Account.Key, bob.Key)
+	}
+
+	// Relaunch fallback re-checks live quota in a single PrepareLaunch pass and falls back to carol.
+	fetchCalls.Store(0)
+	fallbackPrepared, err := PrepareLaunch(ctx, st, &stubOAuth{}, fetcher, selector.NewDefaultSelector(), PrepareOptions{
+		Account:              bob.Key,
+		FallbackOnIneligible: true,
+		Exclude:              map[domain.AccountKey]bool{alice.Key: true},
+		Now:                  now,
+	})
+	if err != nil {
+		t.Fatalf("PrepareLaunch(fallback) error = %v", err)
+	}
+	if fallbackPrepared.Account.Key != carol.Key {
+		t.Fatalf("fallback Account = %q, want %q", fallbackPrepared.Account.Key, carol.Key)
+	}
+	if gotCalls := fetchCalls.Load(); gotCalls != 3 {
+		t.Fatalf("expected 1 RefreshAndFetchAll pass (3 accounts), got %d fetch calls", gotCalls)
+	}
+	stagedID, _, decErr := oauth.DecodeAgyTokenFile(mustReadFile(t, paths.NativeAgyTokenPath()))
+	if decErr != nil || stagedID.Key != carol.Key {
+		t.Fatalf("staged token = (%+v, %v), want carol", stagedID, decErr)
+	}
+}
+
+func TestPrepareLaunchStagingSkipsAgySubprocessAndBoundsRefreshBudget(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 2, 10, 0, 0, time.UTC)
+
+	origID, origSecret := oauth.DefaultClientID, oauth.DefaultClientSecret
+	oauth.DefaultClientID = ""
+	oauth.DefaultClientSecret = ""
+	t.Cleanup(func() {
+		oauth.DefaultClientID = origID
+		oauth.DefaultClientSecret = origSecret
+	})
+	t.Setenv("MULTI_ANTI_OAUTH_CLIENT_ID", "")
+	t.Setenv("MULTI_ANTI_OAUTH_CLIENT_SECRET", "")
+
+	markerPath := filepath.Join(t.TempDir(), "agy-invoked")
+	sentinelBin := buildFakeAgyBinary(t, `package main
+import "os"
+func main() {
+	if p := os.Getenv("SENTINEL_MARKER"); p != "" {
+		_ = os.WriteFile(p, []byte("called"), 0o600)
 	}
 	os.Exit(1)
 }
 `)
+	t.Setenv("SENTINEL_MARKER", markerPath)
 
-	t.Run("refreshes all accounts and statusline cache on tick", func(t *testing.T) {
-		_, paths, st := setupLauncherEnv(t)
-		alice := makeLauncherAccount("alice@example.com", 0.80, "tok-alice", "ref-alice", now.Add(time.Hour))
-		bob := makeLauncherAccount("bob@example.com", 0.60, "tok-bob", "ref-bob", now.Add(time.Hour))
-		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
-			s.Accounts[alice.Key] = alice
-			s.Accounts[bob.Key] = bob
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
+	_, paths, st := setupLauncherEnv(t)
+	alice := makeLauncherAccount("alice@example.com", 0.90, "", "ref-alice-only", time.Time{})
+	alice.Creds.ClientID = ""
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.Accounts[alice.Key] = alice
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-		var mu sync.Mutex
-		calls := map[string]int{}
-		fetcher := &stubFetcher{
-			fetchFn: func(_ context.Context, token string, opts quota.FetchOptions) (domain.QuotaSnapshot, error) {
-				mu.Lock()
-				calls[token]++
-				n := calls[token]
-				mu.Unlock()
-				rem := 0.80
-				if token == "tok-bob" {
-					rem = 0.60
-				}
-				if n >= 2 {
-					if token == "tok-alice" {
-						rem = 0.55
-					} else if token == "tok-bob" {
-						rem = 0.92
-					}
-				}
-				return domain.QuotaSnapshot{
-					FetchedAt: opts.Now,
-					Source:    domain.QuotaSourceSummary,
-					Tier:      domain.TierPro,
-					Buckets: []domain.QuotaBucket{
-						{GroupID: "gemini-5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: rem},
-					},
-				}, nil
-			},
-		}
-
-		stopFile := filepath.Join(t.TempDir(), "stop")
-		type runOut struct {
-			res RunResult
-			err error
-		}
-		runCh := make(chan runOut, 1)
-		var stdout, stderr bytes.Buffer
-		go func() {
-			res, err := Run(ctx, st, &stubOAuth{}, fetcher, selector.NewDefaultSelector(), RunOptions{
-				Binary:          waitBin,
-				RefreshInterval: 30 * time.Millisecond,
-				AutoRelaunch:    false,
-				Stdin:           strings.NewReader(""),
-				Stdout:          &stdout,
-				Stderr:          &stderr,
-				ExtraEnv:        []string{"FAKE_STOP_FILE=" + stopFile},
-				Now:             func() time.Time { return now },
-			})
-			runCh <- runOut{res: res, err: err}
-		}()
-
-		cachePath := paths.StatusLineCacheFile()
-		deadline := time.Now().Add(5 * time.Second)
-		refreshedCache := false
-		for time.Now().Before(deadline) {
-			if raw, err := os.ReadFile(cachePath); err == nil {
-				text := string(raw)
-				if strings.Contains(text, "55%") && strings.Contains(text, "92%") {
-					refreshedCache = true
-					break
-				}
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		if err := os.WriteFile(stopFile, []byte("stop"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-
-		out := <-runCh
-		if out.err != nil {
-			t.Fatalf("Run() error = %v", out.err)
-		}
-		if out.res.ExitCode != 0 {
-			t.Fatalf("Run() ExitCode = %d, want 0 (stderr=%s)", out.res.ExitCode, stderr.String())
-		}
-		if !refreshedCache {
-			raw, _ := os.ReadFile(cachePath)
-			t.Fatalf("statusline cache did not refresh to 55%%/92%% in time; got:\n%s", string(raw))
-		}
-
-		stAfter, err := st.Load(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := stAfter.Accounts[alice.Key].Quota.Buckets[0].RemainingFraction; got != 0.55 {
-			t.Fatalf("alice remaining = %v, want 0.55", got)
-		}
-		if got := stAfter.Accounts[bob.Key].Quota.Buckets[0].RemainingFraction; got != 0.92 {
-			t.Fatalf("bob remaining = %v, want 0.92", got)
-		}
+	realOAuth := oauth.NewGoogleOAuthClient(oauth.Config{AgyBinary: sentinelBin})
+	prepared, err := PrepareLaunch(ctx, st, realOAuth, nil, selector.NewDefaultSelector(), PrepareOptions{
+		NoRefresh: true,
+		Now:       now,
 	})
+	if err != nil {
+		t.Fatalf("PrepareLaunch(NoRefresh, missing client_id) error = %v", err)
+	}
+	if prepared.Account.Key != alice.Key {
+		t.Fatalf("Account = %q, want %q", prepared.Account.Key, alice.Key)
+	}
+	if _, statErr := os.Stat(markerPath); !os.IsNotExist(statErr) {
+		t.Fatalf("PrepareLaunch staging unexpectedly spawned agy subprocess")
+	}
+	stagedID, stagedCreds, decErr := oauth.DecodeAgyTokenFile(mustReadFile(t, paths.NativeAgyTokenPath()))
+	if decErr != nil || stagedID.Key != alice.Key || stagedCreds.RefreshToken != "ref-alice-only" {
+		t.Fatalf("staged token = (%+v, %+v, %v), want alice", stagedID, stagedCreds, decErr)
+	}
 
-	t.Run("skips periodic refresh when NoRefresh is set", func(t *testing.T) {
-		_, _, st := setupLauncherEnv(t)
-		alice := makeLauncherAccount("alice@example.com", 0.80, "tok-alice", "ref-alice", now.Add(time.Hour))
-		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
-			s.Accounts[alice.Key] = alice
-			return nil
-		}); err != nil {
-			t.Fatal(err)
+	slowFetcher := &stubFetcher{
+		fetchFn: func(fetchCtx context.Context, _ string, _ quota.FetchOptions) (domain.QuotaSnapshot, error) {
+			<-fetchCtx.Done()
+			return domain.QuotaSnapshot{}, fetchCtx.Err()
+		},
+	}
+	degraded, err := PrepareLaunch(ctx, st, &stubOAuth{}, slowFetcher, selector.NewDefaultSelector(), PrepareOptions{
+		Account:              alice.Key,
+		FallbackOnIneligible: true,
+		RefreshBudget:        30 * time.Millisecond,
+		Now:                  now,
+	})
+	if err != nil {
+		t.Fatalf("PrepareLaunch(bounded timeout) should degrade gracefully, got err = %v", err)
+	}
+	envMap := envSliceToMap(degraded.Env)
+	wantTS := fmt.Sprintf("%d", now.UTC().Unix())
+	if envMap["MULTI_ANTI_REFRESHED_AT"] != wantTS {
+		t.Fatalf("MULTI_ANTI_REFRESHED_AT = %q, want %q on RefreshBudget timeout", envMap["MULTI_ANTI_REFRESHED_AT"], wantTS)
+	}
+}
+
+func TestRunInteractiveRelaunchFallsBackWhenSignalTargetExhaustedOnLiveRefresh(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 2, 20, 0, 0, time.UTC)
+
+	bin := buildFakeAgyBinary(t, `package main
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+func main() {
+	acct := os.Getenv("MULTI_ANTI_ACCOUNT")
+	if logFile := os.Getenv("FAKE_AGY_LOG"); logFile != "" {
+		f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			os.Exit(9)
 		}
-
-		var mu sync.Mutex
-		totalCalls := 0
-		fetcher := &stubFetcher{
-			fetchFn: func(_ context.Context, _ string, opts quota.FetchOptions) (domain.QuotaSnapshot, error) {
-				mu.Lock()
-				totalCalls++
-				mu.Unlock()
-				return domain.QuotaSnapshot{
-					FetchedAt: opts.Now,
-					Source:    domain.QuotaSourceSummary,
-					Tier:      domain.TierPro,
-					Buckets: []domain.QuotaBucket{
-						{GroupID: "gemini-5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: 0.80},
-					},
-				}, nil
-			},
-		}
-
-		var stdout, stderr bytes.Buffer
-		res, err := Run(ctx, st, &stubOAuth{}, fetcher, selector.NewDefaultSelector(), RunOptions{
-			Binary:          waitBin,
-			NoRefresh:       true,
-			RefreshInterval: 20 * time.Millisecond,
-			AutoRelaunch:    false,
-			Stdin:           strings.NewReader(""),
-			Stdout:          &stdout,
-			Stderr:          &stderr,
-			ExtraEnv:        []string{"FAKE_SLEEP_MS=80"},
-			Now:             func() time.Time { return now },
+		_, _ = f.WriteString(acct + "|" + strings.Join(os.Args[1:], " ") + "\n")
+		_ = f.Close()
+	}
+	if acct == "alice@example.com" {
+		sigDir := filepath.Join(os.Getenv("MULTI_ANTI_HOME"), "signals")
+		_ = os.MkdirAll(sigDir, 0o700)
+		sig, _ := json.Marshal(map[string]any{
+			"conversation_id": "conv-pool-fallback",
+			"from_key":        "alice@example.com",
+			"to_key":          "bob@example.com",
+			"pool":            "3p",
+			"reason":          "quota exhausted",
+			"at":              time.Now().UTC().Format(time.RFC3339),
 		})
-		if err != nil {
-			t.Fatalf("Run(NoRefresh) error = %v", err)
-		}
-		if res.ExitCode != 0 {
-			t.Fatalf("Run(NoRefresh) ExitCode = %d, want 0", res.ExitCode)
-		}
-		mu.Lock()
-		gotCalls := totalCalls
-		mu.Unlock()
-		if gotCalls != 0 {
-			t.Fatalf("expected 0 fetcher calls when NoRefresh=true, got %d", gotCalls)
-		}
+		_ = os.WriteFile(filepath.Join(sigDir, "run-"+os.Getenv("MULTI_ANTI_RUN_ID")+".json"), sig, 0o600)
+		_ = os.WriteFile(filepath.Join(sigDir, "latest.json"), sig, 0o600)
+		os.Exit(1)
+	}
+	fmt.Fprintln(os.Stdout, "ok on "+acct)
+}
+`)
+
+	_, _, st := setupLauncherEnv(t)
+	mk3pAccount := func(email, tok string, gemRem, p3Rem float64) domain.Account {
+		acc := makeLauncherAccount(email, gemRem, tok, "ref-"+email, now.Add(time.Hour))
+		acc.Quota.Buckets = append(acc.Quota.Buckets, domain.QuotaBucket{
+			GroupID: "3p-5h", Pool: domain.Pool3P, Window: domain.Window5h, RemainingFraction: p3Rem,
+		})
+		return acc
+	}
+	alice := mk3pAccount("alice@example.com", "tok-alice", 0.90, 0.90)
+	bob := mk3pAccount("bob@example.com", "tok-bob", 0.80, 0.80)
+	carol := mk3pAccount("carol@example.com", "tok-carol", 0.0, 0.85)
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = alice.Key
+		s.Accounts[alice.Key] = alice
+		s.Accounts[bob.Key] = bob
+		s.Accounts[carol.Key] = carol
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var fetchMu sync.Mutex
+	var fetchPhase int
+	fetcher := &stubFetcher{
+		fetchFn: func(_ context.Context, token string, opts quota.FetchOptions) (domain.QuotaSnapshot, error) {
+			fetchMu.Lock()
+			fetchPhase++
+			afterRelaunch := fetchPhase > 3
+			fetchMu.Unlock()
+
+			gemRem, p3Rem := 0.90, 0.90
+			switch token {
+			case "tok-alice":
+				gemRem, p3Rem = 0.95, 0.95
+			case "tok-bob":
+				gemRem = 0.80
+				if afterRelaunch {
+					p3Rem = 0.0
+				} else {
+					p3Rem = 0.80
+				}
+			case "tok-carol":
+				gemRem, p3Rem = 0.0, 0.85
+			}
+			return domain.QuotaSnapshot{
+				FetchedAt: opts.Now,
+				Source:    domain.QuotaSourceSummary,
+				Tier:      domain.TierPro,
+				Buckets: []domain.QuotaBucket{
+					{GroupID: "gemini-5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: gemRem},
+					{GroupID: "3p-5h", Pool: domain.Pool3P, Window: domain.Window5h, RemainingFraction: p3Rem},
+				},
+			}, nil
+		},
+	}
+
+	logPath := filepath.Join(t.TempDir(), "relaunch.log")
+	var stdout, stderr bytes.Buffer
+	res, err := Run(ctx, st, &stubOAuth{}, fetcher, nil, RunOptions{
+		Binary:             bin,
+		Args:               []string{"--effort", "high"},
+		AutoRelaunch:       true,
+		MaxSwitches:        2,
+		SignalPollInterval: 15 * time.Millisecond,
+		SignalGraceDelay:   25 * time.Millisecond,
+		Stdin:              strings.NewReader(""),
+		Stdout:             &stdout,
+		Stderr:             &stderr,
+		ExtraEnv:           []string{"FAKE_AGY_LOG=" + logPath},
+		Now:                func() time.Time { return now },
 	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if res.ExitCode != 0 || res.LastAccount != carol.Key || len(res.Switches) != 1 {
+		t.Fatalf("unexpected RunResult: %+v (stderr=%s)", res, stderr.String())
+	}
+	if res.Switches[0].FromKey != alice.Key || res.Switches[0].ToKey != carol.Key || res.Switches[0].Pool != domain.Pool3P {
+		t.Fatalf("switch audit = %+v, want from alice to carol in pool 3p", res.Switches[0])
+	}
+	lines := strings.Split(strings.TrimSpace(string(mustReadFile(t, logPath))), "\n")
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], "alice@example.com|") || !strings.HasPrefix(lines[1], "carol@example.com|--conversation conv-pool-fallback -i continue") {
+		t.Fatalf("unexpected invocations: %v", lines)
+	}
 }

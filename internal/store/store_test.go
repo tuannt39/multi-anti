@@ -519,3 +519,50 @@ func TestConcurrentLoadAndUpdate(t *testing.T) {
 		t.Fatalf("Generation = %d, want %d", finalState.Generation, wantCount)
 	}
 }
+
+func TestEnsureNativeBackupLockFreeFastPath(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+
+	origToken := []byte(`{"access_token":"orig-fast"}`)
+	if err := platform.WriteFileAtomic(s.Paths().NativeAgyTokenPath(), origToken, true); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := s.EnsureNativeBackup(ctx)
+	if err != nil {
+		t.Fatalf("initial EnsureNativeBackup() error = %v", err)
+	}
+
+	held := make(chan struct{})
+	release := make(chan struct{})
+	lockDone := make(chan error, 1)
+	go func() {
+		lockDone <- platform.WithFileLock(ctx, s.Paths().StateLockFile(), false, func() error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	<-held
+
+	fastCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancel()
+	got, fastErr := s.EnsureNativeBackup(fastCtx)
+	close(release)
+	if lErr := <-lockDone; lErr != nil {
+		t.Fatalf("lock holder error = %v", lErr)
+	}
+	if fastErr != nil {
+		t.Fatalf("EnsureNativeBackup() blocked under held lock: %v", fastErr)
+	}
+	if got.SHA256 != rec.SHA256 || !got.HadFile {
+		t.Fatalf("fast-path backup mismatch: %+v vs %+v", got, rec)
+	}
+
+	if err := os.Remove(rec.BackupPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnsureNativeBackup(ctx); err == nil || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected missing backup file error after removal, got %v", err)
+	}
+}

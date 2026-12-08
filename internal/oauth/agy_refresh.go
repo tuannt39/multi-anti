@@ -74,7 +74,7 @@ func (c *GoogleOAuthClient) refreshViaAgy(
 
 	var stdoutBuf, stderrBuf bytes.Buffer
 	cmd := exec.CommandContext(refreshCtx, resolvedAgy, "models")
-	cmd.Env = buildAgyRefreshEnv(os.Environ(), tmpHome)
+	cmd.Env = BuildIsolatedAgyEnv(os.Environ(), tmpHome)
 	cmd.Stdout = &stdoutBuf
 	cmd.Stderr = &stderrBuf
 	cmd.WaitDelay = 2 * time.Second
@@ -118,7 +118,9 @@ func (c *GoogleOAuthClient) refreshViaAgy(
 	return creds, false, fmt.Errorf("agy token refresh failed: %s", sanitizeRefreshErr(cmdErr, stderrBuf.String(), stdoutBuf.String(), creds))
 }
 
-func buildAgyRefreshEnv(base []string, tmpHome string) []string {
+// BuildIsolatedAgyEnv returns base with managed multi-anti variables removed
+// and HOME/XDG directories redirected to tmpHome so agy auth commands stay isolated.
+func BuildIsolatedAgyEnv(base []string, tmpHome string) []string {
 	removeKeys := map[string]bool{
 		envKeyNorm("MULTI_ANTI_MANAGED"):      true,
 		envKeyNorm("MULTI_ANTI_ACCOUNT"):      true,

@@ -567,3 +567,72 @@ func TestDescribeResetAndFormatting(t *testing.T) {
 		t.Fatalf("DescribeReset(zero now) = %+v", rtZeroNow)
 	}
 }
+
+func TestConsolidatedDomainHelpers(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 9, 3, 0, 0, 0, time.UTC)
+
+	tierCases := []struct {
+		raw  string
+		want SubscriptionTier
+	}{
+		{"g1-ultra-tier", TierUltra},
+		{"g1-pro-tier", TierPro},
+		{"enterprise-tier", TierEnterprise},
+		{"standard-tier", TierEnterprise},
+		{"free-tier", TierFree},
+		{"legacy-tier", TierFree},
+		{"", TierUnknown},
+	}
+	for _, tc := range tierCases {
+		if got := ClassifyTier(tc.raw); got != tc.want {
+			t.Fatalf("ClassifyTier(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	later := now.Add(2 * time.Hour)
+	earlier := now.Add(time.Hour)
+	if !IsMoreConstrainingReset(0, &later, &earlier) {
+		t.Fatalf("expected later reset to supersede when remaining == 0")
+	}
+	if !IsMoreConstrainingReset(0.5, &earlier, &later) {
+		t.Fatalf("expected earlier reset to supersede when remaining > 0")
+	}
+
+	baseCreds := AccountCredentials{AccessToken: "at-1", RefreshToken: "rt-keep", IDToken: "id-keep", ClientID: "cid-keep", Expiry: now}
+	if IsCredentialsFresher(baseCreds, baseCreds) {
+		t.Fatalf("identical creds should not be fresher")
+	}
+	if !IsCredentialsFresher(baseCreds, AccountCredentials{AccessToken: "at-2", Expiry: now.Add(time.Minute)}) {
+		t.Fatalf("newer expiry access token should be fresher")
+	}
+	merged := baseCreds.MergePreserving(AccountCredentials{AccessToken: "at-2", Expiry: now.Add(time.Minute)})
+	if merged.ClientID != "cid-keep" || merged.RefreshToken != "rt-keep" || merged.IDToken != "id-keep" || merged.AccessToken != "at-2" {
+		t.Fatalf("MergePreserving() = %+v", merged)
+	}
+
+	state := StoreState{
+		Policy: SelectionPolicy{TargetPool: PoolGemini},
+		Accounts: map[AccountKey]Account{
+			"alice@example.com": {
+				Key:   "alice@example.com",
+				Email: "Alice@Example.com",
+				Quota: &QuotaSnapshot{
+					Models: []ModelQuota{{ModelID: "custom-proxy", DisplayName: "Claude Sonnet Proxy"}},
+				},
+			},
+		},
+	}
+	if got := state.Accounts["alice@example.com"].ResolveTargetPool(PoolGemini, "custom-proxy"); got != Pool3P {
+		t.Fatalf("Account.ResolveTargetPool = %q, want %q", got, Pool3P)
+	}
+	if got := state.ResolveTargetPool(PoolGemini, "claude-opus"); got != PoolGemini {
+		t.Fatalf("explicit pool should win over model, got %q", got)
+	}
+	if got := state.ResolveTargetPool("", "custom-proxy"); got != Pool3P {
+		t.Fatalf("StoreState.ResolveTargetPool(model) = %q, want %q", got, Pool3P)
+	}
+	if _, acc, ok := state.FindAccount("missing", "alice@example.com"); !ok || acc.Key != "alice@example.com" {
+		t.Fatalf("FindAccount by case-insensitive email failed: ok=%v acc=%+v", ok, acc)
+	}
+}

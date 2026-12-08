@@ -81,6 +81,25 @@ type LoginOptions struct {
 	Timeout      time.Duration
 }
 
+type noAgyRefreshContextKey struct{}
+
+// WithNoAgyRefresh returns a context that prevents GoogleOAuthClient.Refresh from
+// spawning an agy subprocess fallback when no OAuth client_id is configured.
+func WithNoAgyRefresh(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, noAgyRefreshContextKey{}, true)
+}
+
+func isNoAgyRefreshContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(noAgyRefreshContextKey{}).(bool)
+	return v
+}
+
 // OAuthClient performs OAuth login, token refresh, and native token file import.
 type OAuthClient interface {
 	Login(ctx context.Context, opts LoginOptions) (domain.AccountIdentity, domain.AccountCredentials, error)
@@ -259,7 +278,7 @@ func (c *GoogleOAuthClient) Refresh(ctx context.Context, creds domain.AccountCre
 
 	clientID := firstNonEmpty(creds.ClientID, c.cfg.ClientID)
 	if strings.TrimSpace(clientID) == "" {
-		if strings.TrimSpace(c.cfg.AgyBinary) != "" &&
+		if !isNoAgyRefreshContext(ctx) && strings.TrimSpace(c.cfg.AgyBinary) != "" &&
 			(strings.TrimSpace(creds.AccessToken) == "" || creds.Expiry.IsZero() || !creds.Expiry.After(now)) {
 			return c.refreshViaAgy(ctx, creds, now)
 		}

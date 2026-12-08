@@ -85,6 +85,40 @@ type AccountCredentials struct {
 	ClientID     string    `json:"client_id,omitempty"`
 }
 
+// IsCredentialsFresher reports whether candidate carries newer auth state than cur.
+func IsCredentialsFresher(cur, candidate AccountCredentials) bool {
+	candAT := strings.TrimSpace(candidate.AccessToken)
+	curAT := strings.TrimSpace(cur.AccessToken)
+	if candAT != "" && curAT == "" {
+		return true
+	}
+	if candAT != "" && candidate.Expiry.After(cur.Expiry) {
+		return true
+	}
+	candRT := strings.TrimSpace(candidate.RefreshToken)
+	curRT := strings.TrimSpace(cur.RefreshToken)
+	if candRT != "" && candRT != curRT && !candidate.Expiry.Before(cur.Expiry) {
+		return true
+	}
+	return false
+}
+
+// MergePreserving returns incoming while retaining c's ClientID, RefreshToken,
+// and IDToken when the corresponding incoming fields are empty.
+func (c AccountCredentials) MergePreserving(incoming AccountCredentials) AccountCredentials {
+	merged := incoming
+	if strings.TrimSpace(merged.ClientID) == "" {
+		merged.ClientID = c.ClientID
+	}
+	if strings.TrimSpace(merged.RefreshToken) == "" {
+		merged.RefreshToken = c.RefreshToken
+	}
+	if strings.TrimSpace(merged.IDToken) == "" {
+		merged.IDToken = c.IDToken
+	}
+	return merged
+}
+
 // Account represents a managed Antigravity account and its persisted state.
 type Account struct {
 	Key         AccountKey         `json:"key"`
@@ -113,6 +147,7 @@ type HookSwitchSignal struct {
 	ConversationID string     `json:"conversation_id,omitempty"`
 	FromKey        AccountKey `json:"from_key,omitempty"`
 	ToKey          AccountKey `json:"to_key"`
+	Pool           QuotaPool  `json:"pool,omitempty"`
 	Reason         string     `json:"reason,omitempty"`
 	At             time.Time  `json:"at"`
 }
@@ -126,4 +161,57 @@ type StoreState struct {
 	Accounts      map[AccountKey]Account `json:"accounts"`
 	NativeBackup  *NativeBackupRecord    `json:"native_backup,omitempty"`
 	LastSwitch    *SwitchAuditEntry      `json:"last_switch,omitempty"`
+}
+
+// ResolveTargetPool infers the QuotaPool for targetModel using a's quota snapshot,
+// falling back to policyPool when targetModel is empty or unrecognized.
+func (a Account) ResolveTargetPool(policyPool QuotaPool, targetModel string) QuotaPool {
+	if model := strings.TrimSpace(targetModel); model != "" {
+		if a.Quota != nil {
+			if p := a.Quota.InferPoolForModel(model); p != PoolOther {
+				return p
+			}
+		}
+		if p := (QuotaSnapshot{}).InferPoolForModel(model); p != PoolOther {
+			return p
+		}
+	}
+	return policyPool
+}
+
+// ResolveTargetPool selects the effective QuotaPool for explicitPool or targetModel,
+// falling back to s.Policy.TargetPool.
+func (s StoreState) ResolveTargetPool(explicitPool QuotaPool, targetModel string) QuotaPool {
+	if explicitPool != "" {
+		return explicitPool
+	}
+	if model := strings.TrimSpace(targetModel); model != "" {
+		if p := (QuotaSnapshot{}).InferPoolForModel(model); p != PoolOther {
+			return p
+		}
+		for _, acc := range s.Accounts {
+			if acc.Quota == nil {
+				continue
+			}
+			if p := acc.Quota.InferPoolForModel(model); p != PoolOther {
+				return p
+			}
+		}
+	}
+	return s.Policy.TargetPool
+}
+
+// FindAccount looks up an account by exact key first, then case-insensitive email.
+func (s StoreState) FindAccount(key AccountKey, email string) (AccountKey, Account, bool) {
+	if acc, ok := s.Accounts[key]; ok {
+		return key, acc, true
+	}
+	if clean := strings.TrimSpace(email); clean != "" {
+		for k, acc := range s.Accounts {
+			if strings.EqualFold(strings.TrimSpace(acc.Email), clean) {
+				return k, acc, true
+			}
+		}
+	}
+	return "", Account{}, false
 }

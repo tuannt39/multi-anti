@@ -57,7 +57,7 @@ type scoredCandidate struct {
 // Evaluate picks the best eligible account according to state.Policy or reports OutcomeNoneReady.
 func (s *DefaultSelector) Evaluate(state domain.StoreState, req EvalRequest) domain.SwitchDecision {
 	curKey := resolveCurrentKey(state, req)
-	effectivePool := resolveEffectivePool(state, req)
+	effectivePool := state.ResolveTargetPool(req.TargetPool, req.TargetModel)
 	mode := resolveMode(state.Policy.Mode)
 	ranked := s.rankCandidates(state, req, curKey, effectivePool, mode)
 
@@ -101,7 +101,7 @@ func (s *DefaultSelector) Evaluate(state domain.StoreState, req EvalRequest) dom
 // Rank evaluates and sorts all accounts in state, placing eligible candidates first in mode order.
 func (s *DefaultSelector) Rank(state domain.StoreState, req EvalRequest) []CandidateScore {
 	curKey := resolveCurrentKey(state, req)
-	effectivePool := resolveEffectivePool(state, req)
+	effectivePool := state.ResolveTargetPool(req.TargetPool, req.TargetModel)
 	mode := resolveMode(state.Policy.Mode)
 	ranked := s.rankCandidates(state, req, curKey, effectivePool, mode)
 
@@ -304,27 +304,6 @@ func resolveCurrentKey(state domain.StoreState, req EvalRequest) domain.AccountK
 		return req.CurrentKey
 	}
 	return state.ActiveKey
-}
-
-func resolveEffectivePool(state domain.StoreState, req EvalRequest) domain.QuotaPool {
-	if req.TargetPool != "" {
-		return req.TargetPool
-	}
-	model := strings.TrimSpace(req.TargetModel)
-	if model != "" {
-		if p := (domain.QuotaSnapshot{}).InferPoolForModel(model); p != domain.PoolOther {
-			return p
-		}
-		for _, acc := range state.Accounts {
-			if acc.Quota == nil {
-				continue
-			}
-			if p := acc.Quota.InferPoolForModel(model); p != domain.PoolOther {
-				return p
-			}
-		}
-	}
-	return state.Policy.TargetPool
 }
 
 func resolveMode(m domain.SwitchMode) domain.SwitchMode {

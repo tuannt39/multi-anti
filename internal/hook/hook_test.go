@@ -738,18 +738,19 @@ func TestHandleStatusLine(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
 
-	t.Run("renders active + next and updates cached fractions without clobbering metadata", func(t *testing.T) {
+	t.Run("renders active + next with in-memory stdin overlay without mutating store", func(t *testing.T) {
 		paths, st := setupIsolatedHookEnv(t)
 		a := makeHookAccount("alice@example.com", 0.80, "tok-a", "ref-a", now.Add(time.Hour))
 		b := makeHookAccount("bob@example.com", 0.90, "tok-b", "ref-b", now.Add(time.Hour))
 		writeNativeToken(t, paths, a)
 
-		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		initState, err := st.Update(ctx, func(s *domain.StoreState) error {
 			s.ActiveKey = a.Key
 			s.Accounts[a.Key] = a
 			s.Accounts[b.Key] = b
 			return nil
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
 
@@ -793,15 +794,15 @@ func TestHandleStatusLine(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if stAfter.Generation != initState.Generation {
+			t.Fatalf("HandleStatusLine mutated Generation %d -> %d", initState.Generation, stAfter.Generation)
+		}
 		aliceQ := stAfter.Accounts[a.Key].Quota
 		if aliceQ.Tier != domain.TierPro || aliceQ.EndpointHost != "cloudcode-pa.googleapis.com" || len(aliceQ.Credits) != 1 || aliceQ.ProjectID != "proj-alice@example.com" {
 			t.Fatalf("metadata clobbered: %+v", aliceQ)
 		}
-		if aliceQ.Buckets[0].RemainingFraction != 0.42 {
-			t.Fatalf("bucket remaining = %v, want 0.42", aliceQ.Buckets[0].RemainingFraction)
-		}
-		if aliceQ.Buckets[0].ResetAt == nil || !aliceQ.Buckets[0].ResetAt.Equal(now.Add(time.Hour)) {
-			t.Fatalf("bucket ResetAt = %v, want %v", aliceQ.Buckets[0].ResetAt, now.Add(time.Hour))
+		if aliceQ.Buckets[0].RemainingFraction != 0.80 {
+			t.Fatalf("on-disk bucket remaining = %v, want unchanged 0.80", aliceQ.Buckets[0].RemainingFraction)
 		}
 	})
 
@@ -978,11 +979,12 @@ func TestHandleStatusLine(t *testing.T) {
 		}
 		writeNativeToken(t, paths, a)
 
-		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		initState, err := st.Update(ctx, func(s *domain.StoreState) error {
 			s.ActiveKey = a.Key
 			s.Accounts[a.Key] = a
 			return nil
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
 
@@ -999,9 +1001,12 @@ func TestHandleStatusLine(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if stAfter.Generation != initState.Generation {
+			t.Fatalf("HandleStatusLine bumped Generation %d -> %d", initState.Generation, stAfter.Generation)
+		}
 		buckets := stAfter.Accounts[a.Key].Quota.Buckets
-		if buckets[0].RemainingFraction != 0.20 || buckets[1].RemainingFraction != 0.65 {
-			t.Fatalf("unexpected buckets after matching reset: %+v", buckets)
+		if buckets[0].RemainingFraction != 0.20 || buckets[1].RemainingFraction != 0.80 {
+			t.Fatalf("on-disk buckets mutated after matching reset: %+v", buckets)
 		}
 
 		out, err = h.HandleStatusLine(ctx, []byte(`{"email":"alice@example.com","quota":{"gemini":{"remaining_fraction":0.10}}}`))
@@ -1009,15 +1014,18 @@ func TestHandleStatusLine(t *testing.T) {
 			t.Fatalf("HandleStatusLine(no reset) error = %v", err)
 		}
 		lines = strings.Split(out, "\n")
-		if len(lines) != 2 || !strings.HasPrefix(lines[1], "* alice@example.com") || !strings.Contains(lines[1], "20%(4h)/65%(5d20h)") {
+		if len(lines) != 2 || !strings.HasPrefix(lines[1], "* alice@example.com") || !strings.Contains(lines[1], "20%(4h)/80%(5d20h)") {
 			t.Fatalf("unexpected status table after windowless key without reset:\n%s", out)
 		}
 		stAfter2, err := st.Load(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
+		if stAfter2.Generation != initState.Generation {
+			t.Fatalf("HandleStatusLine(no reset) bumped Generation %d -> %d", initState.Generation, stAfter2.Generation)
+		}
 		buckets2 := stAfter2.Accounts[a.Key].Quota.Buckets
-		if buckets2[0].RemainingFraction != 0.20 || buckets2[1].RemainingFraction != 0.65 {
+		if buckets2[0].RemainingFraction != 0.20 || buckets2[1].RemainingFraction != 0.80 {
 			t.Fatalf("windowless key clobbered buckets: %+v", buckets2)
 		}
 	})
@@ -1143,7 +1151,7 @@ func TestHandleStatusLine(t *testing.T) {
 		}
 	})
 
-	t.Run("auto-enrolls /login account and soft-syncs /logout under SSH_TTY", func(t *testing.T) {
+	t.Run("overlays transient email in memory without mutating state on login or logout", func(t *testing.T) {
 		paths, st := setupIsolatedHookEnv(t)
 		carol := makeHookAccount("carol@example.com", 0.88, "tok-carol", "ref-carol", now.Add(time.Hour))
 		writeNativeToken(t, paths, carol)
@@ -1154,82 +1162,60 @@ func TestHandleStatusLine(t *testing.T) {
 			t.Fatalf("HandleStatusLine(/login) error = %v", err)
 		}
 		if !strings.Contains(out, "* carol@example.com") || !strings.Contains(out, "88%/-") {
-			t.Fatalf("unexpected statusline after auto-enroll:\n%s", out)
+			t.Fatalf("unexpected statusline for transient login overlay:\n%s", out)
 		}
 
-		stAfter, err := st.Load(ctx)
+		stEmpty, err := st.Load(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if stAfter.ActiveKey != carol.Key {
-			t.Fatalf("ActiveKey = %q, want %q", stAfter.ActiveKey, carol.Key)
-		}
-		gotCarol, ok := stAfter.Accounts[carol.Key]
-		if !ok || gotCarol.Creds.AccessToken != "tok-carol" || gotCarol.Quota == nil || len(gotCarol.Quota.Buckets) == 0 || gotCarol.Quota.Buckets[0].RemainingFraction != 0.88 {
-			t.Fatalf("carol not enrolled with merged quota: ok=%v acc=%+v", ok, gotCarol)
+		if stEmpty.Generation != 0 || stEmpty.ActiveKey != "" || len(stEmpty.Accounts) != 0 {
+			t.Fatalf("HandleStatusLine mutated empty store: %+v", stEmpty)
 		}
 
-		stranger := makeHookAccount("stranger@example.com", 0.50, "tok-stranger", "ref-stranger", now.Add(time.Hour))
-		writeNativeToken(t, paths, stranger)
-		if _, err := h.HandleStatusLine(ctx, []byte(`{"email":"carol@example.com"}`)); err != nil {
-			t.Fatalf("HandleStatusLine(mismatch) error = %v", err)
-		}
-		stMismatch, _ := st.Load(ctx)
-		if _, added := stMismatch.Accounts[stranger.Key]; added || stMismatch.ActiveKey != carol.Key {
-			t.Fatalf("mismatched token file leaked into store: %+v", stMismatch)
+		alice := makeHookAccount("alice@example.com", 0.70, "tok-alice", "ref-alice", now.Add(time.Hour))
+		initState, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = alice.Key
+			s.Accounts[alice.Key] = alice
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
 
-		writeNativeToken(t, paths, carol)
+		outOverlay, err := h.HandleStatusLine(ctx, []byte(`{"email":"carol@example.com","plan_tier":"g1-pro-tier","quota":{"gemini-5h":{"remaining_fraction":0.88}}}`))
+		if err != nil {
+			t.Fatalf("HandleStatusLine(overlay) error = %v", err)
+		}
+		if !strings.Contains(outOverlay, "* carol@example.com") || !strings.Contains(outOverlay, "88%/-") || !strings.Contains(outOverlay, "alice@example.com") {
+			t.Fatalf("unexpected overlay output:\n%s", outOverlay)
+		}
+
+		stAfterOverlay, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stAfterOverlay.Generation != initState.Generation || stAfterOverlay.ActiveKey != alice.Key {
+			t.Fatalf("HandleStatusLine mutated store: gen=%d->%d active=%q", initState.Generation, stAfterOverlay.Generation, stAfterOverlay.ActiveKey)
+		}
+		if _, added := stAfterOverlay.Accounts[carol.Key]; added {
+			t.Fatalf("transient overlay persisted carol into store")
+		}
+
 		t.Setenv("SSH_TTY", "multi-anti")
-
-		outStartup, err := h.HandleStatusLine(ctx, []byte(`{}`))
-		if err != nil || outStartup != "" {
-			t.Fatalf("startup signed-out payload got out=%q err=%v, want empty", outStartup, err)
-		}
-		stTransient, _ := st.Load(ctx)
-		if stTransient.ActiveKey != carol.Key {
-			t.Fatalf("startup transient cleared ActiveKey while token file existed: %q", stTransient.ActiveKey)
-		}
-
 		if err := os.Remove(paths.NativeAgyTokenPath()); err != nil {
 			t.Fatal(err)
 		}
 		outLogout, err := h.HandleStatusLine(ctx, []byte(`{}`))
 		if err != nil || outLogout != "" {
-			t.Fatalf("logout payload got out=%q err=%v, want empty", outLogout, err)
+			t.Fatalf("signed-out payload got out=%q err=%v, want empty", outLogout, err)
 		}
-		stLogout, _ := st.Load(ctx)
-		if stLogout.ActiveKey != "" {
-			t.Fatalf("ActiveKey = %q after /logout, want empty", stLogout.ActiveKey)
-		}
-		if _, stillKept := stLogout.Accounts[carol.Key]; !stillKept {
-			t.Fatalf("soft-sync /logout deleted managed account %q", carol.Key)
-		}
-
-		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
-			s.ActiveKey = carol.Key
-			return nil
-		}); err != nil {
+		stLogout, err := st.Load(ctx)
+		if err != nil {
 			t.Fatal(err)
 		}
-
-		t.Setenv("SSH_TTY", "")
-		if outDesktop, err := h.HandleStatusLine(ctx, []byte(`{}`)); err != nil || outDesktop != "" {
-			t.Fatalf("desktop signed-out got out=%q err=%v", outDesktop, err)
-		}
-		stDesktop, _ := st.Load(ctx)
-		if stDesktop.ActiveKey != carol.Key {
-			t.Fatalf("desktop mode without SSH_TTY cleared ActiveKey: %q", stDesktop.ActiveKey)
-		}
-
-		t.Setenv("SSH_TTY", "multi-anti")
-		t.Setenv("MULTI_ANTI_ISOLATED", "1")
-		if outIso, err := h.HandleStatusLine(ctx, []byte(`{}`)); err != nil || outIso != "" {
-			t.Fatalf("isolated signed-out got out=%q err=%v", outIso, err)
-		}
-		stIso, _ := st.Load(ctx)
-		if stIso.ActiveKey != carol.Key {
-			t.Fatalf("isolated session cleared global ActiveKey: %q", stIso.ActiveKey)
+		if stLogout.Generation != initState.Generation || stLogout.ActiveKey != alice.Key {
+			t.Fatalf("signed-out HandleStatusLine mutated store: gen=%d->%d active=%q", initState.Generation, stLogout.Generation, stLogout.ActiveKey)
 		}
 	})
 
@@ -1793,11 +1779,11 @@ func TestHandleStatusLineIgnoresStaleHigherQuotaInSameResetWindow(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stAfter.Generation != baseGen+1 {
-		t.Fatalf("lower quota Generation = %d, want %d", stAfter.Generation, baseGen+1)
+	if stAfter.Generation != baseGen {
+		t.Fatalf("lower quota bumped Generation = %d, want unchanged %d", stAfter.Generation, baseGen)
 	}
-	if got := stAfter.Accounts[a.Key].Quota.Buckets[0].RemainingFraction; got != 0.65 {
-		t.Fatalf("RemainingFraction = %v, want 0.65", got)
+	if got := stAfter.Accounts[a.Key].Quota.Buckets[0].RemainingFraction; got != 0.77 {
+		t.Fatalf("on-disk RemainingFraction = %v, want unchanged 0.77", got)
 	}
 	if !strings.Contains(out, "65%(2h)") {
 		t.Fatalf("expected rendered output to show 65%%(2h), got:\n%s", out)
@@ -1809,11 +1795,11 @@ func TestHandleStatusLineIgnoresStaleHigherQuotaInSameResetWindow(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stAfter.Generation != baseGen+2 {
-		t.Fatalf("window rollover Generation = %d, want %d", stAfter.Generation, baseGen+2)
+	if stAfter.Generation != baseGen {
+		t.Fatalf("window rollover bumped Generation = %d, want unchanged %d", stAfter.Generation, baseGen)
 	}
-	if got := stAfter.Accounts[a.Key].Quota.Buckets[0]; got.RemainingFraction != 1.0 || got.ResetAt == nil || !got.ResetAt.Equal(nextReset) {
-		t.Fatalf("window rollover bucket = %+v, want rem=1.0 reset=%v", got, nextReset)
+	if got := stAfter.Accounts[a.Key].Quota.Buckets[0]; got.RemainingFraction != 0.77 || got.ResetAt == nil || !got.ResetAt.Equal(resetAt) {
+		t.Fatalf("on-disk bucket mutated on rollover = %+v, want rem=0.77 reset=%v", got, resetAt)
 	}
 	if !strings.Contains(out, "100%/-") {
 		t.Fatalf("expected rendered output to show 100%%/-, got:\n%s", out)
@@ -2192,83 +2178,79 @@ func TestHandleStatusLineSyncsPlanTier(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 3, 15, 0, 0, 0, time.UTC)
 
-	t.Run("updates existing account Tier on plan_tier downgrade with buckets", func(t *testing.T) {
+	t.Run("renders plan_tier payload cleanly without mutating stored Tier or metadata", func(t *testing.T) {
 		paths, st := setupIsolatedHookEnv(t)
 		a := makeHookAccount("alice@example.com", 0.80, "tok-a", "ref-a", now.Add(time.Hour))
 		writeNativeToken(t, paths, a)
-		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		initState, err := st.Update(ctx, func(s *domain.StoreState) error {
 			s.ActiveKey = a.Key
 			s.Accounts[a.Key] = a
 			return nil
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
 
 		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
-		if _, err := h.HandleStatusLine(ctx, []byte(`{"email":"alice@example.com","plan_tier":"free-tier","quota":{"gemini-5h":{"remaining_fraction":0.80}}}`)); err != nil {
+		out, err := h.HandleStatusLine(ctx, []byte(`{"email":"alice@example.com","plan_tier":"free-tier","quota":{"gemini-5h":{"remaining_fraction":0.80}}}`))
+		if err != nil {
 			t.Fatalf("HandleStatusLine() error = %v", err)
+		}
+		if !strings.Contains(out, "* alice@example.com") || !strings.Contains(out, "80%/-") {
+			t.Fatalf("unexpected statusline output:\n%s", out)
 		}
 
 		after, err := st.Load(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
+		if after.Generation != initState.Generation {
+			t.Fatalf("HandleStatusLine mutated Generation %d -> %d", initState.Generation, after.Generation)
+		}
 		q := after.Accounts[a.Key].Quota
-		if q == nil || q.Tier != domain.TierFree {
-			t.Fatalf("Quota.Tier = %v, want %v", q, domain.TierFree)
+		if q == nil || q.Tier != domain.TierPro {
+			t.Fatalf("on-disk Quota.Tier = %v, want unchanged %v", q, domain.TierPro)
 		}
 		if q.EndpointHost != "cloudcode-pa.googleapis.com" || q.ProjectID != "proj-alice@example.com" || len(q.Credits) != 1 {
-			t.Fatalf("metadata clobbered after tier update: %+v", q)
+			t.Fatalf("metadata clobbered: %+v", q)
 		}
 	})
 
-	t.Run("updates existing account Tier on plan_tier-only payload and skips redundant writes", func(t *testing.T) {
+	t.Run("plan_tier-only payloads do not write to state.json", func(t *testing.T) {
 		paths, st := setupIsolatedHookEnv(t)
 		a := makeHookAccount("alice@example.com", 0.80, "tok-a", "ref-a", now.Add(time.Hour))
 		writeNativeToken(t, paths, a)
-		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		initState, err := st.Update(ctx, func(s *domain.StoreState) error {
 			s.ActiveKey = a.Key
 			s.Accounts[a.Key] = a
 			return nil
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
 
 		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
-		if _, err := h.HandleStatusLine(ctx, []byte(`{"email":"alice@example.com","plan_tier":"free-tier"}`)); err != nil {
-			t.Fatalf("HandleStatusLine(plan_tier-only) error = %v", err)
-		}
-
-		after, err := st.Load(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		q := after.Accounts[a.Key].Quota
-		if q == nil || q.Tier != domain.TierFree {
-			t.Fatalf("Quota.Tier = %v, want %v", q, domain.TierFree)
-		}
-		if q.EndpointHost != "cloudcode-pa.googleapis.com" || q.ProjectID != "proj-alice@example.com" || len(q.Credits) != 1 {
-			t.Fatalf("metadata clobbered after plan_tier-only update: %+v", q)
-		}
-
-		genAfterDowngrade := after.Generation
 		for _, payload := range []string{
 			`{"email":"alice@example.com","plan_tier":"free-tier"}`,
 			`{"email":"alice@example.com","plan_tier":""}`,
 			`{"email":"alice@example.com","plan_tier":"unknown-xyz"}`,
 		} {
-			if _, err := h.HandleStatusLine(ctx, []byte(payload)); err != nil {
+			out, err := h.HandleStatusLine(ctx, []byte(payload))
+			if err != nil {
 				t.Fatalf("HandleStatusLine(%s) error = %v", payload, err)
+			}
+			if !strings.Contains(out, "* alice@example.com") {
+				t.Fatalf("unexpected statusline output for %s:\n%s", payload, out)
 			}
 			cur, err := st.Load(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cur.Generation != genAfterDowngrade {
-				t.Fatalf("payload %s unexpectedly bumped Generation %d -> %d", payload, genAfterDowngrade, cur.Generation)
+			if cur.Generation != initState.Generation {
+				t.Fatalf("payload %s unexpectedly bumped Generation %d -> %d", payload, initState.Generation, cur.Generation)
 			}
-			if cur.Accounts[a.Key].Quota.Tier != domain.TierFree {
-				t.Fatalf("payload %s overwrote Tier to %v", payload, cur.Accounts[a.Key].Quota.Tier)
+			if cur.Accounts[a.Key].Quota.Tier != domain.TierPro {
+				t.Fatalf("payload %s overwrote on-disk Tier to %v", payload, cur.Accounts[a.Key].Quota.Tier)
 			}
 		}
 	})
@@ -2532,5 +2514,278 @@ func TestRefreshStatusLineCacheSkipsUnchangedAndHonorsContext(t *testing.T) {
 	}
 	if !os.SameFile(changedInfo, afterCancelInfo) {
 		t.Fatalf("canceled RefreshAndRenderStatusLine modified cache file inode")
+	}
+}
+
+func TestHandleStopSkipsAgySubprocessRefreshWhenClientIDUnset(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 1, 3, 47, 0, time.UTC)
+
+	origID, origSecret := oauth.DefaultClientID, oauth.DefaultClientSecret
+	oauth.DefaultClientID = ""
+	oauth.DefaultClientSecret = ""
+	t.Cleanup(func() {
+		oauth.DefaultClientID = origID
+		oauth.DefaultClientSecret = origSecret
+	})
+	t.Setenv("MULTI_ANTI_OAUTH_CLIENT_ID", "")
+	t.Setenv("MULTI_ANTI_OAUTH_CLIENT_SECRET", "")
+
+	sentinelDir := t.TempDir()
+	markerPath := filepath.Join(sentinelDir, "agy-invoked")
+	srcPath := filepath.Join(sentinelDir, "main.go")
+	binName := "sentinel-agy"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	sentinelBin := filepath.Join(sentinelDir, binName)
+	src := `package main
+import "os"
+func main() {
+	if p := os.Getenv("SENTINEL_MARKER"); p != "" {
+		_ = os.WriteFile(p, []byte("called"), 0o600)
+	}
+	os.Exit(1)
+}
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("go", "build", "-o", sentinelBin, srcPath).CombinedOutput(); err != nil {
+		t.Fatalf("compile sentinel binary: %v\n%s", err, out)
+	}
+	t.Setenv("SENTINEL_MARKER", markerPath)
+
+	paths, st := setupIsolatedHookEnv(t)
+	alice := makeHookAccount("alice@example.com", 0.50, "tok-alice", "ref-alice", now.Add(time.Hour))
+	bob := makeHookAccount("bob@example.com", 0.90, "expired-tok-bob", "ref-bob", now.Add(-30*time.Minute))
+	writeNativeToken(t, paths, alice)
+
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = alice.Key
+		s.Accounts[alice.Key] = alice
+		s.Accounts[bob.Key] = bob
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("MULTI_ANTI_ACCOUNT", string(alice.Key))
+	t.Setenv("MULTI_ANTI_RUN_ID", "run-no-agy")
+
+	realOAuth := oauth.NewGoogleOAuthClient(oauth.Config{AgyBinary: sentinelBin})
+	h := NewHandler(HandlerConfig{Store: st, OAuth: realOAuth, Now: func() time.Time { return now }})
+	stdin, _ := json.Marshal(HookInput{
+		ConversationID:    "conv-no-agy",
+		ModelName:         "gemini-4-neon",
+		TerminationReason: "ERROR",
+		Error:             "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 12m3s.",
+	})
+
+	start := time.Now()
+	out, err := h.HandleStop(ctx, stdin)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("HandleStop() error = %v", err)
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("HandleStop() took %v, want < 1s without agy subprocess spawn", elapsed)
+	}
+	if _, statErr := os.Stat(markerPath); !os.IsNotExist(statErr) {
+		t.Fatalf("sentinel agy binary was unexpectedly invoked during HandleStop")
+	}
+
+	var stopOut StopOutput
+	if err := json.Unmarshal(out, &stopOut); err != nil {
+		t.Fatalf("Unmarshal StopOutput error = %v", err)
+	}
+	if stopOut.Decision != "allow" || !strings.Contains(stopOut.Reason, "bob@example.com") {
+		t.Fatalf("unexpected StopOutput: %+v", stopOut)
+	}
+
+	stAfter, err := st.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantUntil := now.Add(12*time.Minute + 3*time.Second)
+	gotAlice := stAfter.Accounts[alice.Key]
+	if gotAlice.Health.Status != domain.HealthCooldown || gotAlice.Health.CooldownUntil == nil || !gotAlice.Health.CooldownUntil.Equal(wantUntil) {
+		t.Fatalf("alice health = %+v, want cooldown until %v", gotAlice.Health, wantUntil)
+	}
+	if stAfter.ActiveKey != bob.Key {
+		t.Fatalf("ActiveKey = %q, want %q", stAfter.ActiveKey, bob.Key)
+	}
+
+	stagedRaw, err := os.ReadFile(paths.NativeAgyTokenPath())
+	if err != nil {
+		t.Fatalf("ReadFile(NativeAgyTokenPath) error = %v", err)
+	}
+	stagedID, stagedCreds, err := oauth.DecodeAgyTokenFile(stagedRaw)
+	if err != nil {
+		t.Fatalf("DecodeAgyTokenFile() error = %v", err)
+	}
+	if stagedID.Key != bob.Key || stagedCreds.RefreshToken != "ref-bob" {
+		t.Fatalf("staged token = (%+v, %+v), want bob", stagedID, stagedCreds)
+	}
+
+	sig, ok, err := ReadRunSwitchSignal(paths, "run-no-agy")
+	if err != nil || !ok {
+		t.Fatalf("ReadRunSwitchSignal() = (%+v, %v, %v), want present", sig, ok, err)
+	}
+	if sig.ConversationID != "conv-no-agy" || sig.FromKey != alice.Key || sig.ToKey != bob.Key {
+		t.Fatalf("run signal = %+v, want switch alice -> bob", sig)
+	}
+}
+
+func TestHandleStopBoundsDirectOAuthRefreshBudget(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 1, 3, 47, 0, time.UTC)
+
+	paths, st := setupIsolatedHookEnv(t)
+	alice := makeHookAccount("alice@example.com", 0.50, "tok-alice", "ref-alice", now.Add(time.Hour))
+	bob := makeHookAccount("bob@example.com", 0.90, "stale-tok-bob", "ref-bob", now.Add(-time.Minute))
+	bob.Creds.ClientID = "direct-client-id"
+	writeNativeToken(t, paths, alice)
+
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = alice.Key
+		s.Accounts[alice.Key] = alice
+		s.Accounts[bob.Key] = bob
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	callStart := time.Now()
+	var sawBoundedDeadline bool
+	oa := &stubOAuthClient{
+		refreshFn: func(refreshCtx context.Context, creds domain.AccountCredentials, _ time.Duration, _ time.Time) (domain.AccountCredentials, bool, error) {
+			dl, ok := refreshCtx.Deadline()
+			if ok && dl.Sub(callStart) <= stopSwitchRefreshBudget+time.Second {
+				sawBoundedDeadline = true
+			}
+			return creds, false, context.DeadlineExceeded
+		},
+	}
+
+	t.Setenv("MULTI_ANTI_ACCOUNT", string(alice.Key))
+	t.Setenv("MULTI_ANTI_RUN_ID", "run-budget")
+
+	h := NewHandler(HandlerConfig{Store: st, OAuth: oa, Now: func() time.Time { return now }})
+	stdin, _ := json.Marshal(HookInput{
+		ConversationID:    "conv-budget",
+		ModelName:         "gemini-4-neon",
+		TerminationReason: "ERROR",
+		Error:             "429 RESOURCE_EXHAUSTED: Individual quota reached. Resets in 12m3s.",
+	})
+
+	out, err := h.HandleStop(ctx, stdin)
+	if err != nil {
+		t.Fatalf("HandleStop() error = %v", err)
+	}
+	if !sawBoundedDeadline {
+		t.Fatalf("expected OAuth Refresh ctx to have deadline <= stopSwitchRefreshBudget (%v)", stopSwitchRefreshBudget)
+	}
+
+	var stopOut StopOutput
+	if err := json.Unmarshal(out, &stopOut); err != nil {
+		t.Fatalf("Unmarshal StopOutput error = %v", err)
+	}
+	if stopOut.Decision != "allow" || !strings.Contains(stopOut.Reason, "bob@example.com") {
+		t.Fatalf("unexpected StopOutput: %+v", stopOut)
+	}
+
+	stAfter, err := st.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfter.ActiveKey != bob.Key {
+		t.Fatalf("ActiveKey = %q, want %q", stAfter.ActiveKey, bob.Key)
+	}
+
+	stagedRaw, err := os.ReadFile(paths.NativeAgyTokenPath())
+	if err != nil {
+		t.Fatalf("ReadFile(NativeAgyTokenPath) error = %v", err)
+	}
+	stagedID, _, err := oauth.DecodeAgyTokenFile(stagedRaw)
+	if err != nil || stagedID.Key != bob.Key {
+		t.Fatalf("staged token = (%+v, %v), want bob", stagedID, err)
+	}
+
+	sig, ok, err := ReadRunSwitchSignal(paths, "run-budget")
+	if err != nil || !ok || sig.ToKey != bob.Key {
+		t.Fatalf("ReadRunSwitchSignal() = (%+v, %v, %v), want bob", sig, ok, err)
+	}
+}
+
+func TestHandleStopDoesNotReuseExhaustedNativeTokenAndRecordsPool(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 1, 10, 0, 0, time.UTC)
+
+	paths, st := setupIsolatedHookEnv(t)
+	alice := makeHookAccount("alice@example.com", 0.40, "tok-a", "ref-a", now.Add(time.Hour))
+	bob := makeHookAccount("bob@example.com", 0.0, "tok-b", "ref-b", now.Add(time.Hour))
+	carol := makeHookAccount("carol@example.com", 0.85, "tok-c", "ref-c", now.Add(time.Hour))
+	carol.Quota.Buckets = append(carol.Quota.Buckets, domain.QuotaBucket{
+		GroupID: "3p-5h", DisplayName: "Claude/GPT 5h", Pool: domain.Pool3P, Window: domain.Window5h, RemainingFraction: 0.85,
+	})
+	bob.Quota.Buckets = append(bob.Quota.Buckets, domain.QuotaBucket{
+		GroupID: "3p-5h", DisplayName: "Claude/GPT 5h", Pool: domain.Pool3P, Window: domain.Window5h, RemainingFraction: 0.0,
+	})
+	alice.Quota.Buckets = append(alice.Quota.Buckets, domain.QuotaBucket{
+		GroupID: "3p-5h", DisplayName: "Claude/GPT 5h", Pool: domain.Pool3P, Window: domain.Window5h, RemainingFraction: 0.40,
+	})
+
+	// Native token points to bob (HealthReady, but 0% remaining quota).
+	writeNativeToken(t, paths, bob)
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = alice.Key
+		s.Accounts[alice.Key] = alice
+		s.Accounts[bob.Key] = bob
+		s.Accounts[carol.Key] = carol
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("MULTI_ANTI_ACCOUNT", string(alice.Key))
+	t.Setenv("MULTI_ANTI_RUN_ID", "run-exhausted-native")
+
+	h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+	stdin, _ := json.Marshal(HookInput{
+		ConversationID:    "conv-pool",
+		ModelName:         "claude-opus-4-6",
+		TerminationReason: "ERROR",
+		Error:             "429 RESOURCE_EXHAUSTED: Individual quota reached. Resets in 12m3s.",
+	})
+	out, err := h.HandleStop(ctx, stdin)
+	if err != nil {
+		t.Fatalf("HandleStop() error = %v", err)
+	}
+	var stopOut StopOutput
+	if err := json.Unmarshal(out, &stopOut); err != nil {
+		t.Fatalf("Unmarshal StopOutput error = %v", err)
+	}
+	if strings.Contains(stopOut.Reason, "already switched") {
+		t.Fatalf("HandleStop falsely reused exhausted native token: %+v", stopOut)
+	}
+	if !strings.Contains(stopOut.Reason, "carol@example.com") {
+		t.Fatalf("expected switch to carol, got: %+v", stopOut)
+	}
+
+	stAfter, err := st.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfter.ActiveKey != carol.Key {
+		t.Fatalf("ActiveKey = %q, want %q", stAfter.ActiveKey, carol.Key)
+	}
+
+	sig, ok, err := ReadRunSwitchSignal(paths, "run-exhausted-native")
+	if err != nil || !ok {
+		t.Fatalf("ReadRunSwitchSignal() = (%+v, %v, %v), want present", sig, ok, err)
+	}
+	if sig.ToKey != carol.Key || sig.Pool != domain.Pool3P {
+		t.Fatalf("signal = %+v, want ToKey=%q Pool=%q", sig, carol.Key, domain.Pool3P)
 	}
 }

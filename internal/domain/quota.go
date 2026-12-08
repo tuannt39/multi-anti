@@ -328,7 +328,7 @@ func reduceMinCandidate(candidates []poolCandidate) (float64, *time.Time, bool) 
 			best = c
 			continue
 		}
-		if c.remaining == best.remaining && isMoreConstrainingReset(c.remaining, c.resetAt, best.resetAt) {
+		if c.remaining == best.remaining && IsMoreConstrainingReset(c.remaining, c.resetAt, best.resetAt) {
 			best.resetAt = c.resetAt
 		}
 	}
@@ -340,7 +340,9 @@ func reduceMinCandidate(candidates []poolCandidate) (float64, *time.Time, bool) 
 	return best.remaining, resetCopy, true
 }
 
-func isMoreConstrainingReset(remaining float64, candidate, current *time.Time) bool {
+// IsMoreConstrainingReset reports whether candidate supersedes current for tie-breaking
+// (latest reset when remaining == 0, earliest reset otherwise).
+func IsMoreConstrainingReset(remaining float64, candidate, current *time.Time) bool {
 	if candidate == nil {
 		return false
 	}
@@ -379,6 +381,23 @@ func (q QuotaSnapshot) InferPoolForModel(model string) QuotaPool {
 // ClassifyPool maps a model ID, display name, or quota group label to its QuotaPool.
 func ClassifyPool(s string) QuotaPool {
 	return classifyModelString(s)
+}
+
+// ClassifyTier maps a plan tier label (such as paidTier or plan_tier) to its SubscriptionTier.
+func ClassifyTier(raw string) SubscriptionTier {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case strings.Contains(lower, "ultra"):
+		return TierUltra
+	case strings.Contains(lower, "pro"):
+		return TierPro
+	case strings.Contains(lower, "enterprise") || strings.Contains(lower, "standard"):
+		return TierEnterprise
+	case strings.Contains(lower, "free") || strings.Contains(lower, "legacy"):
+		return TierFree
+	default:
+		return TierUnknown
+	}
 }
 
 // ClassifyWindow maps a quota group ID, display name, or bucket label to its QuotaWindow.

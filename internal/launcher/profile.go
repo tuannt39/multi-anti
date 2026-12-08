@@ -24,13 +24,15 @@ var ErrNoReadyAccounts = errors.New("no ready accounts available")
 
 // PrepareOptions configures pre-launch account selection, quota refresh, and staging.
 type PrepareOptions struct {
-	Account    domain.AccountKey
-	Model      string
-	TargetPool domain.QuotaPool
-	Isolate    bool
-	NoRefresh  bool
-	Exclude    map[domain.AccountKey]bool
-	Now        time.Time
+	Account              domain.AccountKey
+	Model                string
+	TargetPool           domain.QuotaPool
+	Isolate              bool
+	NoRefresh            bool
+	FallbackOnIneligible bool
+	RefreshBudget        time.Duration
+	Exclude              map[domain.AccountKey]bool
+	Now                  time.Time
 }
 
 // PreparedLaunch describes the selected account, staged token location, and child environment.
@@ -67,15 +69,15 @@ func PrepareLaunch(
 		now = now.UTC()
 	}
 
-	if _, err := st.EnsureNativeBackup(ctx); err != nil {
+	launchCtx := store.WithNoSync(ctx)
+	if _, err := st.EnsureNativeBackup(launchCtx); err != nil {
 		return PreparedLaunch{}, fmt.Errorf("ensure native backup: %w", err)
 	}
-
 	if !opts.Isolate {
-		_, _ = quota.SyncNativeTokenIfFresher(ctx, st, now)
+		_, _ = quota.SyncNativeTokenIfFresher(launchCtx, st, now)
 	}
 
-	initialState, err := st.Load(ctx)
+	initialState, err := st.Load(launchCtx)
 	if err != nil {
 		return PreparedLaunch{}, err
 	}
@@ -85,18 +87,21 @@ func PrepareLaunch(
 
 	explicitKey, err := resolveExplicitAccount(initialState, opts.Account)
 	if err != nil {
+		if !opts.FallbackOnIneligible {
+			return PreparedLaunch{}, err
+		}
+		explicitKey = ""
+	}
+
+	refreshedQuotas, err := refreshLaunchQuotas(ctx, launchCtx, st, oauthClient, fetcher, opts, now)
+	if err != nil {
 		return PreparedLaunch{}, err
 	}
 
-	refreshedQuotas := false
-	if !opts.NoRefresh && fetcher != nil {
-		if _, err := quota.RefreshAndFetchAll(ctx, st, oauthClient, fetcher, nil, quota.FetchOptions{Now: now}); err != nil {
-			return PreparedLaunch{}, fmt.Errorf("refresh quotas: %w", err)
-		}
-		refreshedQuotas = true
+	state, err := st.Load(launchCtx)
+	if err != nil {
+		return PreparedLaunch{}, err
 	}
-
-	paths := st.Paths()
 	excluded := make(map[domain.AccountKey]bool, len(opts.Exclude))
 	for k, v := range opts.Exclude {
 		if v {
@@ -104,129 +109,26 @@ func PrepareLaunch(
 		}
 	}
 
-	var chosen domain.Account
-	var decision domain.SwitchDecision
-	var encodedToken []byte
+	chosen, decision, encodedToken, err := selectLaunchCandidate(launchCtx, st, oauthClient, sel, state, explicitKey, excluded, opts, now)
+	if err != nil {
+		if decision.Outcome != "" {
+			return PreparedLaunch{Decision: decision}, err
+		}
+		return PreparedLaunch{}, err
+	}
 
-	state, err := st.Load(ctx)
+	stagedPath, homeOverride, childEnv, err := stageLaunchProfile(launchCtx, st.Paths(), chosen, encodedToken, opts, refreshedQuotas, now)
 	if err != nil {
 		return PreparedLaunch{}, err
 	}
 
-	maxAttempts := max(1, len(state.Accounts))
-	selected := false
-	for range maxAttempts {
-		if explicitKey != "" {
-			if excluded[explicitKey] {
-				return PreparedLaunch{}, fmt.Errorf("account %q is excluded", explicitKey)
-			}
-			acc, ok := state.Accounts[explicitKey]
-			if !ok {
-				return PreparedLaunch{}, fmt.Errorf("account %q not found", explicitKey)
-			}
-			eff := acc.Health.EffectiveStatus(now)
-			if eff == domain.HealthDisabled || eff == domain.HealthNeedsReauth {
-				return PreparedLaunch{}, fmt.Errorf("account %q is %s: %s", acc.Key, eff, acc.Health.Reason)
-			}
-			outcome := domain.OutcomeKeepCurrent
-			if state.ActiveKey != "" && state.ActiveKey != acc.Key {
-				outcome = domain.OutcomeSwitched
-			}
-			decision = domain.SwitchDecision{
-				Outcome: outcome,
-				FromKey: state.ActiveKey,
-				ToKey:   acc.Key,
-				Reason:  "explicit account selected",
-			}
-			chosen = acc
-		} else {
-			decision = sel.Evaluate(state, selector.EvalRequest{
-				CurrentKey:  state.ActiveKey,
-				TargetPool:  opts.TargetPool,
-				TargetModel: opts.Model,
-				ExcludeKeys: excluded,
-				Now:         now,
-			})
-			if decision.Outcome == domain.OutcomeNoneReady || decision.ToKey == "" {
-				return PreparedLaunch{Decision: decision}, formatNoReadyError(decision, now)
-			}
-			acc, ok := state.Accounts[decision.ToKey]
-			if !ok {
-				excluded[decision.ToKey] = true
-				continue
-			}
-			chosen = acc
-		}
-
-		if oauthClient != nil && oauth.NeedsRefresh(chosen.Creds, state.Policy.RefreshSkew, now) {
-			refreshed, _, revoked, refreshErr := quota.RefreshAccountToken(ctx, st, oauthClient, chosen.Key, state.Policy.RefreshSkew, now, quota.RefreshIfExpiring)
-			if revoked {
-				if explicitKey != "" {
-					return PreparedLaunch{}, refreshErr
-				}
-				excluded[chosen.Key] = true
-				state, err = st.Load(ctx)
-				if err != nil {
-					return PreparedLaunch{}, err
-				}
-				continue
-			}
-			if !quota.CanStageWithoutRefresh(chosen.Creds, refreshErr) {
-				if explicitKey != "" {
-					return PreparedLaunch{}, refreshErr
-				}
-				excluded[chosen.Key] = true
-				continue
-			}
-			if refreshErr == nil {
-				chosen.Creds = refreshed
-			}
-		}
-
-		encoded, encErr := oauth.EncodeVerifiedAgyToken(chosen, chosen.Creds)
-		if encErr != nil {
-			return PreparedLaunch{}, encErr
-		}
-		encodedToken = encoded
-		selected = true
-		break
-	}
-
-	if !selected {
-		return PreparedLaunch{Decision: decision}, formatNoReadyError(decision, now)
-	}
-
-	var stagedPath string
-	var homeOverride string
-	var childEnv []string
-
-	if opts.Isolate {
-		profDir := paths.ProfileDir(chosen.Key)
-		if err := platform.EnsurePrivateDir(profDir); err != nil {
-			return PreparedLaunch{}, fmt.Errorf("ensure profile dir %q: %w", profDir, err)
-		}
-		stagedPath = filepath.Join(profDir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
-		if err := platform.WriteFileAtomic(stagedPath, encodedToken, true); err != nil {
-			return PreparedLaunch{}, fmt.Errorf("stage isolated token %q: %w", stagedPath, err)
-		}
-		if err := projectSharedAgyFiles(paths, profDir); err != nil {
-			return PreparedLaunch{}, err
-		}
-		homeOverride = profDir
-		childEnv = buildIsolatedEnv(paths, profDir, chosen.Key)
-	} else {
-		stagedPath = paths.NativeAgyTokenPath()
-		childEnv = buildDefaultEnv(paths, chosen.Key)
-	}
-	childEnv = withLauncherRefreshEnv(childEnv, opts.NoRefresh, refreshedQuotas, now)
-
-	updatedState, err := st.Update(ctx, func(s *domain.StoreState) error {
+	updatedState, err := st.Update(launchCtx, func(s *domain.StoreState) error {
 		acc, ok := s.Accounts[chosen.Key]
 		if !ok {
 			return fmt.Errorf("account %q disappeared before launch", chosen.Key)
 		}
 		if !opts.Isolate {
-			if err := platform.WriteFileAtomic(stagedPath, encodedToken, true); err != nil {
+			if err := platform.WriteFileAtomicNoSyncContext(launchCtx, stagedPath, encodedToken, true); err != nil {
 				return fmt.Errorf("stage native token %q: %w", stagedPath, err)
 			}
 		}
@@ -262,6 +164,221 @@ func PrepareLaunch(
 	}, nil
 }
 
+func refreshLaunchQuotas(
+	parentCtx, launchCtx context.Context,
+	st store.Store,
+	oauthClient oauth.OAuthClient,
+	fetcher quota.QuotaFetcher,
+	opts PrepareOptions,
+	now time.Time,
+) (bool, error) {
+	if opts.NoRefresh || fetcher == nil {
+		return false, nil
+	}
+	refreshCtx := launchCtx
+	var refreshCancel context.CancelFunc
+	if opts.RefreshBudget > 0 {
+		refreshCtx, refreshCancel = context.WithTimeout(launchCtx, opts.RefreshBudget)
+	}
+	_, refErr := quota.RefreshAndFetchAll(refreshCtx, st, oauthClient, fetcher, nil, quota.FetchOptions{Now: now})
+	if refreshCancel != nil {
+		refreshCancel()
+	}
+	if refErr == nil {
+		return true, nil
+	}
+	if opts.RefreshBudget <= 0 || parentCtx.Err() != nil {
+		return false, fmt.Errorf("refresh quotas: %w", refErr)
+	}
+	return errors.Is(refErr, context.DeadlineExceeded), nil
+}
+
+func selectLaunchCandidate(
+	launchCtx context.Context,
+	st store.Store,
+	oauthClient oauth.OAuthClient,
+	sel selector.Selector,
+	state domain.StoreState,
+	explicitKey domain.AccountKey,
+	excluded map[domain.AccountKey]bool,
+	opts PrepareOptions,
+	now time.Time,
+) (domain.Account, domain.SwitchDecision, []byte, error) {
+	maxAttempts := len(state.Accounts) + 1
+	if explicitKey != "" {
+		maxAttempts++
+	}
+	var decision domain.SwitchDecision
+	for range maxAttempts {
+		var chosen domain.Account
+		if explicitKey != "" {
+			var retryFallback bool
+			var pickErr error
+			chosen, decision, retryFallback, pickErr = pickExplicitLaunchCandidate(sel, state, explicitKey, excluded, opts, now)
+			if pickErr != nil {
+				return domain.Account{}, domain.SwitchDecision{}, nil, pickErr
+			}
+			if retryFallback {
+				explicitKey = ""
+				continue
+			}
+		} else {
+			decision = sel.Evaluate(state, selector.EvalRequest{
+				CurrentKey:  state.ActiveKey,
+				TargetPool:  opts.TargetPool,
+				TargetModel: opts.Model,
+				ExcludeKeys: excluded,
+				Now:         now,
+			})
+			if decision.Outcome == domain.OutcomeNoneReady || decision.ToKey == "" {
+				return domain.Account{}, decision, nil, formatNoReadyError(decision, now)
+			}
+			acc, ok := state.Accounts[decision.ToKey]
+			if !ok {
+				excluded[decision.ToKey] = true
+				continue
+			}
+			chosen = acc
+		}
+
+		if oauthClient != nil && oauth.NeedsRefresh(chosen.Creds, state.Policy.RefreshSkew, now) {
+			refreshed, _, revoked, refreshErr := quota.RefreshAccountToken(oauth.WithNoAgyRefresh(launchCtx), st, oauthClient, chosen.Key, state.Policy.RefreshSkew, now, quota.RefreshIfExpiring)
+			if revoked {
+				if explicitKey != "" && !opts.FallbackOnIneligible {
+					return domain.Account{}, domain.SwitchDecision{}, nil, refreshErr
+				}
+				excluded[chosen.Key] = true
+				explicitKey = ""
+				var loadErr error
+				state, loadErr = st.Load(launchCtx)
+				if loadErr != nil {
+					return domain.Account{}, domain.SwitchDecision{}, nil, loadErr
+				}
+				continue
+			}
+			if !quota.CanStageWithoutRefresh(chosen.Creds, refreshErr) {
+				if explicitKey != "" && !opts.FallbackOnIneligible {
+					return domain.Account{}, domain.SwitchDecision{}, nil, refreshErr
+				}
+				excluded[chosen.Key] = true
+				explicitKey = ""
+				continue
+			}
+			if refreshErr == nil {
+				chosen.Creds = refreshed
+			}
+		}
+
+		encoded, encErr := oauth.EncodeVerifiedAgyToken(chosen, chosen.Creds)
+		if encErr != nil {
+			return domain.Account{}, domain.SwitchDecision{}, nil, encErr
+		}
+		return chosen, decision, encoded, nil
+	}
+
+	return domain.Account{}, decision, nil, formatNoReadyError(decision, now)
+}
+
+func pickExplicitLaunchCandidate(
+	sel selector.Selector,
+	state domain.StoreState,
+	explicitKey domain.AccountKey,
+	excluded map[domain.AccountKey]bool,
+	opts PrepareOptions,
+	now time.Time,
+) (domain.Account, domain.SwitchDecision, bool, error) {
+	if excluded[explicitKey] {
+		if !opts.FallbackOnIneligible {
+			return domain.Account{}, domain.SwitchDecision{}, false, fmt.Errorf("account %q is excluded", explicitKey)
+		}
+		return domain.Account{}, domain.SwitchDecision{}, true, nil
+	}
+	acc, ok := state.Accounts[explicitKey]
+	if !ok {
+		if !opts.FallbackOnIneligible {
+			return domain.Account{}, domain.SwitchDecision{}, false, fmt.Errorf("account %q not found", explicitKey)
+		}
+		excluded[explicitKey] = true
+		return domain.Account{}, domain.SwitchDecision{}, true, nil
+	}
+	outcome := domain.OutcomeKeepCurrent
+	if state.ActiveKey != "" && state.ActiveKey != acc.Key {
+		outcome = domain.OutcomeSwitched
+	}
+	if opts.FallbackOnIneligible {
+		ranked := sel.Rank(state, selector.EvalRequest{
+			CurrentKey:  state.ActiveKey,
+			TargetPool:  opts.TargetPool,
+			TargetModel: opts.Model,
+			ExcludeKeys: excluded,
+			Now:         now,
+		})
+		var score selector.CandidateScore
+		var found bool
+		for _, c := range ranked {
+			if c.Key == explicitKey {
+				score = c
+				found = true
+				break
+			}
+		}
+		if !found || !score.Eligible {
+			excluded[explicitKey] = true
+			return domain.Account{}, domain.SwitchDecision{}, true, nil
+		}
+		return acc, domain.SwitchDecision{
+			Outcome:            outcome,
+			FromKey:            state.ActiveKey,
+			ToKey:              acc.Key,
+			Reason:             "explicit account selected",
+			CandidateRemaining: score.Remaining,
+			Pool:               state.ResolveTargetPool(opts.TargetPool, opts.Model),
+		}, false, nil
+	}
+
+	eff := acc.Health.EffectiveStatus(now)
+	if eff == domain.HealthDisabled || eff == domain.HealthNeedsReauth {
+		return domain.Account{}, domain.SwitchDecision{}, false, fmt.Errorf("account %q is %s: %s", acc.Key, eff, acc.Health.Reason)
+	}
+	return acc, domain.SwitchDecision{
+		Outcome: outcome,
+		FromKey: state.ActiveKey,
+		ToKey:   acc.Key,
+		Reason:  "explicit account selected",
+	}, false, nil
+}
+
+func stageLaunchProfile(
+	launchCtx context.Context,
+	paths platform.Paths,
+	chosen domain.Account,
+	encodedToken []byte,
+	opts PrepareOptions,
+	refreshedQuotas bool,
+	now time.Time,
+) (stagedPath, homeOverride string, childEnv []string, err error) {
+	if opts.Isolate {
+		profDir := paths.ProfileDir(chosen.Key)
+		if err := platform.EnsurePrivateDir(profDir); err != nil {
+			return "", "", nil, fmt.Errorf("ensure profile dir %q: %w", profDir, err)
+		}
+		stagedPath = filepath.Join(profDir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+		if err := platform.WriteFileAtomicNoSyncContext(launchCtx, stagedPath, encodedToken, true); err != nil {
+			return "", "", nil, fmt.Errorf("stage isolated token %q: %w", stagedPath, err)
+		}
+		if err := projectSharedAgyFiles(paths, profDir); err != nil {
+			return "", "", nil, err
+		}
+		homeOverride = profDir
+		childEnv = buildIsolatedEnv(paths, profDir, chosen.Key)
+	} else {
+		stagedPath = paths.NativeAgyTokenPath()
+		childEnv = buildDefaultEnv(paths, chosen.Key)
+	}
+	childEnv = withLauncherRefreshEnv(childEnv, opts.NoRefresh, refreshedQuotas, now)
+	return stagedPath, homeOverride, childEnv, nil
+}
+
 // SyncBackStagedToken persists OAuth token updates written by agy back to the store
 // only when the staged token still belongs to expectedEmail and credentials changed.
 func SyncBackStagedToken(ctx context.Context, st store.Store, stagedPath string, expectedEmail string) error {
@@ -290,7 +407,7 @@ func SyncBackStagedToken(ctx context.Context, st store.Store, stagedPath string,
 	if err != nil {
 		return err
 	}
-	targetKey, acc, ok := findMatchingAccount(state, decodedID.Key, wantEmail)
+	targetKey, acc, ok := state.FindAccount(decodedID.Key, wantEmail)
 	if !ok || !credentialsChanged(acc.Creds, decodedCreds) {
 		return nil
 	}
@@ -306,29 +423,7 @@ func SyncBackStagedToken(ctx context.Context, st store.Store, stagedPath string,
 		if !credentialsChanged(cur.Creds, decodedCreds) {
 			return nil
 		}
-		syncNow := time.Now().UTC()
-		merged := decodedCreds
-		if strings.TrimSpace(merged.ClientID) == "" {
-			merged.ClientID = cur.Creds.ClientID
-		}
-		if strings.TrimSpace(merged.RefreshToken) == "" {
-			merged.RefreshToken = cur.Creds.RefreshToken
-		}
-		if strings.TrimSpace(merged.IDToken) == "" {
-			merged.IDToken = cur.Creds.IDToken
-		}
-		cur.Creds = merged
-		if cur.Health.Status == domain.HealthNeedsReauth {
-			cur.Health = domain.AccountHealth{
-				Status:    domain.HealthReady,
-				UpdatedAt: syncNow,
-			}
-		}
-		if cur.Quota != nil && cur.Quota.FetchError != "" && !oauth.NeedsRefresh(merged, 0, syncNow) {
-			qCopy := *cur.Quota
-			qCopy.FetchError = ""
-			cur.Quota = &qCopy
-		}
+		quota.MergeNativeCredentials(&cur, decodedCreds, time.Now().UTC())
 		s.Accounts[targetKey] = cur
 		return nil
 	})
@@ -452,25 +547,10 @@ func resolveRealUserHome() string {
 	if h := strings.TrimSpace(os.Getenv("HOME")); h != "" {
 		return h
 	}
-	h, err := os.UserHomeDir()
-	if err == nil {
+	if h, err := os.UserHomeDir(); err == nil {
 		return strings.TrimSpace(h)
 	}
 	return ""
-}
-
-func findMatchingAccount(state domain.StoreState, key domain.AccountKey, email string) (domain.AccountKey, domain.Account, bool) {
-	if acc, ok := state.Accounts[key]; ok {
-		return key, acc, true
-	}
-	if email != "" {
-		for k, acc := range state.Accounts {
-			if strings.EqualFold(strings.TrimSpace(acc.Email), email) {
-				return k, acc, true
-			}
-		}
-	}
-	return "", domain.Account{}, false
 }
 
 func credentialsChanged(a, b domain.AccountCredentials) bool {

@@ -1286,4 +1286,30 @@ func TestGoogleOAuthClientRefreshViaAgy(t *testing.T) {
 			t.Fatalf("Refresh() = (%v, %v), want refreshed=false ErrMissingClientID", refreshed, err)
 		}
 	})
+
+	t.Run("skips agy subprocess fallback when WithNoAgyRefresh is set", func(t *testing.T) {
+		setDefaultClientCredentialsForTest(t, "", "")
+		t.Setenv("MULTI_ANTI_OAUTH_CLIENT_ID", "")
+		t.Setenv("MULTI_ANTI_OAUTH_CLIENT_SECRET", "")
+
+		logPath := filepath.Join(t.TempDir(), "should-not-spawn.json")
+		t.Setenv("FAKE_AGY_REFRESH_LOG", logPath)
+
+		client := NewGoogleOAuthClient(Config{
+			AgyBinary: sharedFakeAgyPath,
+		})
+		creds := domain.AccountCredentials{
+			AccessToken:  "ya29.expired",
+			RefreshToken: "1//rt",
+			Expiry:       now.Add(-30 * time.Minute),
+		}
+
+		got, refreshed, err := client.Refresh(WithNoAgyRefresh(context.Background()), creds, 5*time.Minute, now)
+		if refreshed || !errors.Is(err, ErrMissingClientID) {
+			t.Fatalf("Refresh(WithNoAgyRefresh) = (%+v, %v, %v), want refreshed=false ErrMissingClientID", got, refreshed, err)
+		}
+		if _, statErr := os.Stat(logPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected agy fallback not to be spawned when WithNoAgyRefresh is set")
+		}
+	})
 }

@@ -3378,3 +3378,78 @@ func TestRunRefreshesAllExpiredAccountsBeforeSelecting(t *testing.T) {
 		t.Fatalf("healthy-pro 3p remaining = (%v, %v), want 1.00", rem, ok)
 	}
 }
+
+func TestSwitchAndNextSkipAgySubprocessWithGoogleOAuthWhenClientIDUnset(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 2, 30, 0, 0, time.UTC)
+	paths, st := setupCLIEnv(t)
+	fakeAgy := buildFakeAgyBinary(t)
+
+	prevID, prevSecret := oauth.DefaultClientID, oauth.DefaultClientSecret
+	oauth.DefaultClientID = ""
+	oauth.DefaultClientSecret = ""
+	t.Cleanup(func() {
+		oauth.DefaultClientID = prevID
+		oauth.DefaultClientSecret = prevSecret
+	})
+	t.Setenv("MULTI_ANTI_OAUTH_CLIENT_ID", "")
+	t.Setenv("MULTI_ANTI_OAUTH_CLIENT_SECRET", "")
+
+	logPath := filepath.Join(t.TempDir(), "agy-calls.log")
+	t.Setenv("FAKE_AGY_REFRESH_MODE", "")
+	t.Setenv("FAKE_AGY_EXIT_CODE", "9")
+	t.Setenv("FAKE_AGY_LOG", logPath)
+
+	alice := makeAccount("alice@example.com", 0.30, 0.30, "expired-a", "rt-alice", now.Add(-time.Hour))
+	alice.Creds.ClientID = ""
+	bob := makeAccount("bob@example.com", 0.90, 0.90, "expired-b", "rt-bob", now.Add(-time.Hour))
+	bob.Creds.ClientID = ""
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = alice.Key
+		s.Accounts[alice.Key] = alice
+		s.Accounts[bob.Key] = bob
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	cfg := Config{
+		AgyBinary: fakeAgy,
+		Store:     st,
+		Fetcher:   &stubFetcher{},
+		Stdout:    &stdout,
+		Stderr:    &stderr,
+		Now:       func() time.Time { return now },
+	}
+
+	if code := Run(ctx, []string{"next", "--no-refresh", "--json"}, cfg); code != 0 {
+		t.Fatalf("next --no-refresh failed code=%d stderr=%s", code, stderr.String())
+	}
+	rawNext, err := os.ReadFile(paths.NativeAgyTokenPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagedID, _, err := oauth.DecodeAgyTokenFile(rawNext)
+	if err != nil || stagedID.Key != bob.Key {
+		t.Fatalf("next staged token = (%+v, %v), want bob", stagedID, err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"switch", "alice@example.com", "--json"}, cfg); code != 0 {
+		t.Fatalf("switch explicit failed code=%d stderr=%s", code, stderr.String())
+	}
+	rawSwitch, err := os.ReadFile(paths.NativeAgyTokenPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagedID, _, err = oauth.DecodeAgyTokenFile(rawSwitch)
+	if err != nil || stagedID.Key != alice.Key {
+		t.Fatalf("switch staged token = (%+v, %v), want alice", stagedID, err)
+	}
+	if _, statErr := os.Stat(logPath); !os.IsNotExist(statErr) {
+		calledLog, _ := os.ReadFile(logPath)
+		t.Fatalf("agy subprocess was unexpectedly invoked during switch/next: %s", string(calledLog))
+	}
+}
