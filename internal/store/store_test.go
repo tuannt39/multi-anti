@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sync"
 	"testing"
@@ -41,7 +42,7 @@ func TestLoadInitialAndBackfill(t *testing.T) {
 		if got.Accounts == nil {
 			t.Fatalf("Accounts map is nil")
 		}
-		if got.Policy != domain.DefaultSelectionPolicy() {
+		if !reflect.DeepEqual(got.Policy, domain.DefaultSelectionPolicy()) {
 			t.Fatalf("Policy = %+v, want %+v", got.Policy, domain.DefaultSelectionPolicy())
 		}
 	})
@@ -58,7 +59,7 @@ func TestLoadInitialAndBackfill(t *testing.T) {
 		if got.Accounts == nil {
 			t.Fatalf("Accounts map is nil after backfill")
 		}
-		if got.Policy != domain.DefaultSelectionPolicy() {
+		if !reflect.DeepEqual(got.Policy, domain.DefaultSelectionPolicy()) {
 			t.Fatalf("Policy = %+v, want %+v", got.Policy, domain.DefaultSelectionPolicy())
 		}
 	})

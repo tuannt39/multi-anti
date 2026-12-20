@@ -79,6 +79,30 @@ func parseTargetPoolFlag(raw string, allowAll bool) (domain.QuotaPool, error) {
 	}
 }
 
+func parseModelChainFlag(raw string) (chain []string, disabled bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "none") {
+		return nil, true
+	}
+	chain = domain.NormalizeModelChain(strings.Split(trimmed, ","))
+	if len(chain) == 0 {
+		return nil, true
+	}
+	return chain, false
+}
+
+func parseFallbackOrderFlag(raw string) (domain.FallbackOrder, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return "", nil
+	}
+	order := domain.FallbackOrder(trimmed)
+	if !order.IsValid() {
+		return "", fmt.Errorf("invalid --fallback-order %q (expected model_then_account or account_then_model)", raw)
+	}
+	return order, nil
+}
+
 func parseInterspersedFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 	var flagArgs []string
 	var positionals []string
@@ -272,15 +296,17 @@ multi-anti flags (before '--'):
   --account <email-or-key>           Explicitly select an account
   --model <model>                    Select account pool for model AND forward --model to agy
   --pool <gemini|3p>                 Override target quota pool for selection
+  --model-chain <m1,m2,...|none>     Ordered model failover chain (overrides policy; 'none' disables)
+  --fallback-order <order>           Failover order: model_then_account or account_then_model
   --isolate                          Run agy in a per-account HOME directory
   --no-refresh                       Skip pre-launch quota refresh
   --auto-relaunch                    Relaunch and continue interactive agy on Stop switch signal (default true)
   --no-auto-relaunch                 Disable automatic interactive relaunch on quota switch
-  --max-switches <N>                 Max auto-switch retries (default max(3, accounts))
+  --max-switches <N>                 Max auto-switch retries (default max(3, accounts * chain))
   --agy-bin <path>                   Override agy executable path
 `
 	case "policy":
-		text = "Usage: multi-anti policy [--mode highest_remaining|fill_first|round_robin|priority] [--threshold <0..1>] [--cooldown <dur>] [--refresh-skew <dur>] [--pool <gemini|3p|all>] [--json]\n"
+		text = "Usage: multi-anti policy [--mode highest_remaining|fill_first|round_robin|priority] [--threshold <0..1>] [--cooldown <dur>] [--refresh-skew <dur>] [--pool <gemini|3p|all>] [--model-chain <m1,m2,...|none>] [--fallback-order <model_then_account|account_then_model>] [--json]\n"
 	case "enable":
 		text = "Usage: multi-anti enable <email-or-key>\n"
 	case "disable":

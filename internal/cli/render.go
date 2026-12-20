@@ -21,16 +21,32 @@ const (
 	maxCellTextLen  = 72
 )
 
+// PoolCooldownView is the redacted JSON representation of a single-pool cooldown.
+type PoolCooldownView struct {
+	Reason           string     `json:"reason,omitempty"`
+	Until            *time.Time `json:"until,omitempty"`
+	UntilLocal       string     `json:"until_local,omitempty"`
+	Remaining        string     `json:"remaining,omitempty"`
+	RemainingSeconds *int64     `json:"remaining_seconds,omitempty"`
+	UpdatedAt        time.Time  `json:"updated_at,omitzero"`
+}
+
 // HealthView is the redacted JSON representation of an account's health state.
 type HealthView struct {
-	Status                   domain.HealthStatus `json:"status"`
-	EffectiveStatus          domain.HealthStatus `json:"effective_status"`
-	Reason                   string              `json:"reason,omitempty"`
-	CooldownUntil            *time.Time          `json:"cooldown_until,omitempty"`
-	CooldownUntilLocal       string              `json:"cooldown_until_local,omitempty"`
-	CooldownRemaining        string              `json:"cooldown_remaining,omitempty"`
-	CooldownRemainingSeconds *int64              `json:"cooldown_remaining_seconds,omitempty"`
-	UpdatedAt                time.Time           `json:"updated_at,omitzero"`
+	Status                   domain.HealthStatus                 `json:"status"`
+	EffectiveStatus          domain.HealthStatus                 `json:"effective_status"`
+	Reason                   string                              `json:"reason,omitempty"`
+	CooldownUntil            *time.Time                          `json:"cooldown_until,omitempty"`
+	CooldownUntilLocal       string                              `json:"cooldown_until_local,omitempty"`
+	CooldownRemaining        string                              `json:"cooldown_remaining,omitempty"`
+	CooldownRemainingSeconds *int64                              `json:"cooldown_remaining_seconds,omitempty"`
+	PoolCooldowns            map[domain.QuotaPool]PoolCooldownView `json:"pool_cooldowns,omitempty"`
+	UpdatedAt                time.Time                           `json:"updated_at,omitzero"`
+
+	singlePoolCooldown       bool
+	cooldownTag              string
+	cooldownDisplayRemaining string
+	cooldownDisplayUntil     *time.Time
 }
 
 // QuotaBucketView is the JSON representation of a single quota pool bucket.
@@ -100,11 +116,13 @@ type AccountView struct {
 
 // PolicyView is the JSON representation of domain.SelectionPolicy with human-readable durations.
 type PolicyView struct {
-	Mode                  domain.SwitchMode `json:"mode"`
-	TargetPool            domain.QuotaPool  `json:"target_pool,omitempty"`
-	MinRemainingThreshold float64           `json:"min_remaining_threshold"`
-	CooldownDefault       string            `json:"cooldown_default"`
-	RefreshSkew           string            `json:"refresh_skew"`
+	Mode                  domain.SwitchMode    `json:"mode"`
+	TargetPool            domain.QuotaPool     `json:"target_pool,omitempty"`
+	ModelChain            []string             `json:"model_chain,omitempty"`
+	FallbackOrder         domain.FallbackOrder `json:"fallback_order,omitempty"`
+	MinRemainingThreshold float64              `json:"min_remaining_threshold"`
+	CooldownDefault       string               `json:"cooldown_default"`
+	RefreshSkew           string               `json:"refresh_skew"`
 }
 
 // AccountsListView is the redacted JSON output of `accounts`.
@@ -159,6 +177,7 @@ type SwitchResultView struct {
 	Outcome   domain.SwitchOutcome `json:"outcome"`
 	FromKey   domain.AccountKey    `json:"from_key,omitempty"`
 	ToKey     domain.AccountKey    `json:"to_key,omitempty"`
+	ToModel   string               `json:"to_model,omitempty"`
 	Pool      domain.QuotaPool     `json:"pool,omitempty"`
 	Reason    string               `json:"reason,omitempty"`
 	Remaining *float64             `json:"remaining,omitempty"`
@@ -219,6 +238,8 @@ func buildPolicyView(p domain.SelectionPolicy) PolicyView {
 	return PolicyView{
 		Mode:                  p.Mode,
 		TargetPool:            p.TargetPool,
+		ModelChain:            slices.Clone(p.ModelChain),
+		FallbackOrder:         p.FallbackOrder,
 		MinRemainingThreshold: p.MinRemainingThreshold,
 		CooldownDefault:       p.CooldownDefault.String(),
 		RefreshSkew:           p.RefreshSkew.String(),
@@ -239,14 +260,17 @@ func resetViewFields(resetAt *time.Time, now time.Time, displayLoc *time.Locatio
 	return atLocal, resetIn, resetInSecs
 }
 
-func buildHealthView(h domain.AccountHealth, now time.Time, displayLoc *time.Location) HealthView {
+func buildHealthView(acc domain.Account, threshold float64, now time.Time, displayLoc *time.Location) HealthView {
+	h := acc.Health
 	eff := h.EffectiveStatus(now)
 	view := HealthView{
-		Status:          h.Status,
-		EffectiveStatus: eff,
-		Reason:          h.Reason,
-		CooldownUntil:   copyTimePtr(h.CooldownUntil),
-		UpdatedAt:       h.UpdatedAt,
+		Status:               h.Status,
+		EffectiveStatus:      eff,
+		Reason:               h.Reason,
+		CooldownUntil:        copyTimePtr(h.CooldownUntil),
+		UpdatedAt:            h.UpdatedAt,
+		cooldownTag:          "cooldown",
+		cooldownDisplayUntil: copyTimePtr(h.CooldownUntil),
 	}
 	if eff == domain.HealthCooldown {
 		if rt, ok := domain.DescribeReset(h.CooldownUntil, now, displayLoc); ok && !rt.Due {
@@ -254,6 +278,50 @@ func buildHealthView(h domain.AccountHealth, now time.Time, displayLoc *time.Loc
 			view.CooldownUntilLocal = rt.AtLocal
 			secs := rt.RemainingSecs
 			view.CooldownRemainingSeconds = &secs
+			view.cooldownDisplayRemaining = rt.Compact
+		}
+	}
+	activePCs := acc.ActivePoolCooldowns(now)
+	if len(activePCs) > 0 {
+		view.PoolCooldowns = make(map[domain.QuotaPool]PoolCooldownView, len(activePCs))
+		for p, pc := range activePCs {
+			pcView := PoolCooldownView{
+				Reason:    pc.Reason,
+				Until:     copyTimePtr(pc.Until),
+				UpdatedAt: pc.UpdatedAt,
+			}
+			if rt, ok := domain.DescribeReset(pc.Until, now, displayLoc); ok && !rt.Due {
+				pcView.Remaining = rt.Compact
+				pcView.UntilLocal = rt.AtLocal
+				secs := rt.RemainingSecs
+				pcView.RemainingSeconds = &secs
+			}
+			view.PoolCooldowns[p] = pcView
+		}
+	}
+	if eff == domain.HealthCooldown && len(activePCs) == 1 && acc.Quota != nil {
+		var (
+			tag string
+			pc  domain.PoolCooldown
+			ok  bool
+		)
+		if gpc, has := activePCs[domain.PoolGemini]; has {
+			if rem, _, hasPool := acc.Quota.PoolRemainingAt(domain.Pool3P, now); hasPool && rem > 0 && rem >= threshold {
+				tag, pc, ok = "gemini cd", gpc, true
+			}
+		} else if ppc, has := activePCs[domain.Pool3P]; has {
+			if rem, _, hasPool := acc.Quota.PoolRemainingAt(domain.PoolGemini, now); hasPool && rem > 0 && rem >= threshold {
+				tag, pc, ok = "3p cd", ppc, true
+			}
+		}
+		if ok {
+			view.singlePoolCooldown = true
+			view.cooldownTag = tag
+			view.cooldownDisplayUntil = copyTimePtr(pc.Until)
+			view.cooldownDisplayRemaining = ""
+			if rt, descOK := domain.DescribeReset(pc.Until, now, displayLoc); descOK && !rt.Due {
+				view.cooldownDisplayRemaining = rt.Compact
+			}
 		}
 	}
 	return view
@@ -322,7 +390,7 @@ func buildQuotaSnapshotView(q *domain.QuotaSnapshot, includeModels bool, filterP
 	return view
 }
 
-func buildAccountView(acc domain.Account, activeKey domain.AccountKey, pool domain.QuotaPool, includeQuota bool, now time.Time, displayLoc *time.Location) AccountView {
+func buildAccountView(acc domain.Account, activeKey domain.AccountKey, pool domain.QuotaPool, includeQuota bool, threshold float64, now time.Time, displayLoc *time.Location) AccountView {
 	tier := domain.TierUnknown
 	var remPtr *float64
 	var resetPtr *time.Time
@@ -358,7 +426,7 @@ func buildAccountView(acc domain.Account, activeKey domain.AccountKey, pool doma
 		DisplayName:           acc.DisplayName,
 		Active:                acc.Key == activeKey,
 		Priority:              acc.Priority,
-		Health:                buildHealthView(acc.Health, now, displayLoc),
+		Health:                buildHealthView(acc, threshold, now, displayLoc),
 		Tier:                  tier,
 		PrimaryRemaining:      remPtr,
 		PrimaryResetAt:        resetPtr,
@@ -417,11 +485,15 @@ func buildQuotaReportView(
 			}
 		}
 
+		remPool := targetPool
+		if remPool == "" && len(state.Policy.ModelChain) > 0 {
+			remPool = state.ResolveTargetPool("", state.Policy.ModelChain[0])
+		}
 		var remPtr *float64
 		var pctPtr *int
 		hasData := acc.Quota != nil && (len(acc.Quota.Buckets) > 0 || len(acc.Quota.Models) > 0)
 		if hasData {
-			if rem, resetAt, ok := acc.Quota.PoolRemainingAt(targetPool, now); ok {
+			if rem, resetAt, ok := acc.Quota.PoolRemainingAt(remPool, now); ok {
 				clamped := clampFraction(rem)
 				pct := roundPercent(clamped)
 				remPtr = &clamped
@@ -447,7 +519,7 @@ func buildQuotaReportView(
 			Eligible:         c.Eligible,
 			SkipReason:       c.SkipReason,
 			Priority:         acc.Priority,
-			Health:           buildHealthView(acc.Health, now, displayLoc),
+			Health:           buildHealthView(acc, state.Policy.MinRemainingThreshold, now, displayLoc),
 			Tier:             tier,
 			Remaining:        remPtr,
 			RemainingPercent: pctPtr,
@@ -490,7 +562,7 @@ func renderAccountsTable(w io.Writer, state domain.StoreState, native nativeToke
 		}
 		label := formatAccountLabel(acc)
 		tier := formatTier(acc.Quota)
-		health := formatHealthLabel(acc.Health, now)
+		health := formatHealthViewLabel(buildHealthView(acc, state.Policy.MinRemainingThreshold, now, time.UTC))
 		gemCell := hook.FormatDualWindowCell(acc.Quota, domain.PoolGemini, now)
 		cpCell := hook.FormatDualWindowCell(acc.Quota, domain.Pool3P, now)
 		lastUsed := formatTimeRelative(acc.LastUsedAt, now)
@@ -633,9 +705,19 @@ func renderQuotaBreakdown(w io.Writer, accounts []QuotaAccountView, now time.Tim
 		if a.Active {
 			header += " [*]"
 		}
-		if a.Health.EffectiveStatus == domain.HealthCooldown && a.Health.CooldownUntil != nil {
-			if rt, ok := domain.DescribeReset(a.Health.CooldownUntil, now, displayLoc); ok && !rt.Due {
-				header += fmt.Sprintf(" [cooldown: %s]", rt.FormatDetail())
+		if a.Health.EffectiveStatus == domain.HealthCooldown {
+			tag := a.Health.cooldownTag
+			if tag == "" {
+				tag = "cooldown"
+			}
+			until := a.Health.CooldownUntil
+			if a.Health.singlePoolCooldown {
+				until = a.Health.cooldownDisplayUntil
+			}
+			if until != nil {
+				if rt, ok := domain.DescribeReset(until, now, displayLoc); ok && !rt.Due {
+					header += fmt.Sprintf(" [%s: %s]", tag, rt.FormatDetail())
+				}
 			}
 		}
 		if !a.Quota.FetchedAt.IsZero() && now.Sub(a.Quota.FetchedAt) >= time.Minute {
@@ -740,11 +822,17 @@ func renderPolicy(w io.Writer, p domain.SelectionPolicy) {
 	if p.TargetPool != "" {
 		pool = string(p.TargetPool)
 	}
-	fmt.Fprintf(w, "mode:          %s\n", p.Mode)
-	fmt.Fprintf(w, "target_pool:   %s\n", pool)
-	fmt.Fprintf(w, "threshold:     %.2f (%.0f%%)\n", p.MinRemainingThreshold, p.MinRemainingThreshold*100)
-	fmt.Fprintf(w, "cooldown:      %s\n", p.CooldownDefault)
-	fmt.Fprintf(w, "refresh_skew:  %s\n", p.RefreshSkew)
+	fmt.Fprintf(w, "mode:            %s\n", p.Mode)
+	fmt.Fprintf(w, "target_pool:     %s\n", pool)
+	if len(p.ModelChain) > 0 {
+		fmt.Fprintf(w, "model_chain:     %s\n", strings.Join(p.ModelChain, ", "))
+	}
+	if p.FallbackOrder != "" {
+		fmt.Fprintf(w, "fallback_order:  %s\n", p.FallbackOrder)
+	}
+	fmt.Fprintf(w, "threshold:       %.2f (%.0f%%)\n", p.MinRemainingThreshold, p.MinRemainingThreshold*100)
+	fmt.Fprintf(w, "cooldown:        %s\n", p.CooldownDefault)
+	fmt.Fprintf(w, "refresh_skew:    %s\n", p.RefreshSkew)
 }
 
 func renderPluginStatus(w io.Writer, status hook.PluginStatus) {
@@ -817,13 +905,20 @@ func formatTimeRelative(t *time.Time, now time.Time) string {
 	return domain.FormatDurationCompact(diff) + " ago"
 }
 
-func formatHealthLabel(h domain.AccountHealth, now time.Time) string {
-	return formatHealthViewLabel(buildHealthView(h, now, time.UTC))
-}
-
 func formatHealthViewLabel(h HealthView) string {
-	if h.EffectiveStatus == domain.HealthCooldown && h.CooldownRemaining != "" {
-		return fmt.Sprintf("cooldown (%s)", h.CooldownRemaining)
+	if h.EffectiveStatus == domain.HealthCooldown {
+		tag := h.cooldownTag
+		if tag == "" {
+			tag = "cooldown"
+		}
+		rem := h.CooldownRemaining
+		if h.singlePoolCooldown {
+			rem = h.cooldownDisplayRemaining
+		}
+		if rem != "" {
+			return fmt.Sprintf("%s (%s)", tag, rem)
+		}
+		return tag
 	}
 	return string(h.EffectiveStatus)
 }

@@ -60,11 +60,14 @@ boilerplate paragraphs.
    error (`401`, `UNAUTHENTICATED`, `invalid_grant`), or a Google account
    verification block (`Verification Required`, `Verify your account`,
    `VALIDATION_REQUIRED`), the hook resolves subagent
-   `conversationId`s to the root conversation, marks the current account in
-   `cooldown`, `needs_reauth`, or `needs_verification`, stages the next ready
-   account, and writes a per-run switch signal (`run-<id>.json`) so
-   `multi-anti run` (interactive auto-relaunch enabled by default) cleanly
-   restarts `agy` with `--conversation <id> -i continue` to resume work.
+   `conversationId`s to the root conversation (skipping `SYSTEM_SDK` `SessionStart`
+   lines), records quota cooldowns per pool (`pool_cooldowns`) while keeping
+   `needs_reauth` and `needs_verification` account-wide, advances through any
+   configured `--model-chain` (`model_then_account` or `account_then_model`),
+   stages the next ready account when rotating accounts, and writes a per-run
+   switch signal (`run-<id>.json`) so `multi-anti run` (interactive auto-relaunch
+   enabled by default) cleanly restarts `agy` with `--conversation <id> -i continue`
+   (and `--model <slug>` when a model chain is active) to resume work.
    `multi-anti quota` and `multi-anti run` also detect `VALIDATION_REQUIRED`
    proactively, preserve cached quota, and auto-recover `needs_verification`
    to `ready` once CloudCode returns a valid quota snapshot. Cached quota

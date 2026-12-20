@@ -26,22 +26,26 @@ import (
 )
 
 const (
-	headlessCaptureMaxBytes      = 64 * 1024
-	defaultSignalPollInterval    = 200 * time.Millisecond
-	defaultSignalGraceDelay      = 400 * time.Millisecond
-	defaultRelaunchRefreshBudget = 10 * time.Second
+	headlessCaptureMaxBytes         = 64 * 1024
+	defaultSignalPollInterval       = 200 * time.Millisecond
+	defaultSignalGraceDelay         = 400 * time.Millisecond
+	defaultRelaunchRefreshBudget    = 10 * time.Second
+	interactiveExcludeResetDuration = time.Minute
 )
 
 // RunOptions configures launching and managing an agy child process.
 type RunOptions struct {
-	Binary       string
-	Args         []string
-	Account      domain.AccountKey
-	Model        string
-	TargetPool   domain.QuotaPool
-	Isolate      bool
-	NoRefresh    bool
-	AutoRelaunch bool
+	Binary            string
+	Args              []string
+	Account           domain.AccountKey
+	Model             string
+	TargetPool        domain.QuotaPool
+	ModelChain        []string
+	DisableModelChain bool
+	FallbackOrder     domain.FallbackOrder
+	Isolate           bool
+	NoRefresh         bool
+	AutoRelaunch      bool
 	// MaxSwitches caps automatic switch-and-relaunch attempts after the initial run (0 disables relaunches).
 	MaxSwitches        int
 	SignalPollInterval time.Duration
@@ -62,10 +66,11 @@ type RunResult struct {
 }
 
 type pendingSwitch struct {
-	fromKey domain.AccountKey
-	reason  string
-	trigger string
-	at      time.Time
+	fromKey   domain.AccountKey
+	fromModel string
+	reason    string
+	trigger   string
+	at        time.Time
 }
 
 // Run prepares an eligible account, executes agy (directly attached in interactive mode or
@@ -102,10 +107,33 @@ func Run(
 		_ = hook.ClearRunSwitchSignal(paths, runID)
 	}()
 
+	var (
+		effectiveModelChain    []string
+		effectiveFallbackOrder domain.FallbackOrder
+	)
+	switch {
+	case opts.DisableModelChain:
+	case len(opts.ModelChain) > 0:
+		effectiveModelChain = domain.NormalizeModelChain(opts.ModelChain)
+		effectiveFallbackOrder = opts.FallbackOrder
+	case strings.TrimSpace(opts.Model) == "" && opts.TargetPool == "":
+		if stState, loadErr := st.Load(store.WithNoSync(ctx)); loadErr == nil {
+			effectiveModelChain = domain.NormalizeModelChain(stState.Policy.ModelChain)
+			effectiveFallbackOrder = stState.Policy.FallbackOrder
+		}
+		if opts.FallbackOrder != "" {
+			effectiveFallbackOrder = opts.FallbackOrder
+		}
+	}
+
 	headless := isHeadlessArgs(opts.Args)
 	args := slices.Clone(opts.Args)
 	excluded := make(map[domain.AccountKey]bool)
 	nextAccount := opts.Account
+	nextModel := opts.Model
+	var prevKey domain.AccountKey
+	var prevModel string
+	forceSwitch := false
 	switchesUsed := 0
 	var pending *pendingSwitch
 	relaunchFromStop := false
@@ -116,7 +144,7 @@ func Run(
 	for {
 		now := nowFn().UTC()
 		effectivePool := opts.TargetPool
-		if relaunchFromStop && effectivePool == "" && strings.TrimSpace(opts.Model) == "" && relaunchPool != "" {
+		if relaunchFromStop && len(effectiveModelChain) == 0 && effectivePool == "" && strings.TrimSpace(opts.Model) == "" && relaunchPool != "" {
 			effectivePool = relaunchPool
 		}
 		var refreshBudget time.Duration
@@ -125,8 +153,13 @@ func Run(
 		}
 		prepared, err := PrepareLaunch(ctx, st, oauthClient, fetcher, sel, PrepareOptions{
 			Account:              nextAccount,
-			Model:                opts.Model,
+			Model:                nextModel,
 			TargetPool:           effectivePool,
+			ModelChain:           effectiveModelChain,
+			FallbackOrder:        effectiveFallbackOrder,
+			CurrentKey:           prevKey,
+			CurrentModel:         prevModel,
+			ForceSwitch:          forceSwitch,
 			Isolate:              opts.Isolate,
 			NoRefresh:            opts.NoRefresh,
 			FallbackOnIneligible: relaunchFromStop,
@@ -141,10 +174,16 @@ func Run(
 			}
 			return result, err
 		}
+		prevKey = ""
+		prevModel = ""
+		forceSwitch = false
 
 		if relaunchFromStop {
 			if pendingStopIdx >= 0 && pendingStopIdx < len(result.Switches) {
 				result.Switches[pendingStopIdx].ToKey = prepared.Account.Key
+				if prepared.Model != "" {
+					result.Switches[pendingStopIdx].ToModel = prepared.Model
+				}
 				if prepared.Decision.Pool != "" {
 					result.Switches[pendingStopIdx].Pool = prepared.Decision.Pool
 				}
@@ -157,18 +196,28 @@ func Run(
 			pendingStopIdx = -1
 		}
 
+		activeModel := strings.TrimSpace(prepared.Model)
+		if activeModel == "" {
+			activeModel = strings.TrimSpace(nextModel)
+		}
+		if len(effectiveModelChain) > 0 && activeModel != "" {
+			args = withModelArg(args, activeModel)
+		}
+
 		result.LastAccount = prepared.Account.Key
 		result.Decision = prepared.Decision
 
 		if pending != nil {
 			entry := domain.SwitchAuditEntry{
-				At:      pending.at,
-				Outcome: domain.OutcomeSwitched,
-				FromKey: pending.fromKey,
-				ToKey:   prepared.Account.Key,
-				Reason:  pending.reason,
-				Pool:    prepared.Decision.Pool,
-				Trigger: pending.trigger,
+				At:        pending.at,
+				Outcome:   domain.OutcomeSwitched,
+				FromKey:   pending.fromKey,
+				ToKey:     prepared.Account.Key,
+				FromModel: pending.fromModel,
+				ToModel:   prepared.Model,
+				Reason:    pending.reason,
+				Pool:      prepared.Decision.Pool,
+				Trigger:   pending.trigger,
 			}
 			result.Switches = append(result.Switches, entry)
 			_, _ = st.Update(store.WithNoSync(ctx), func(s *domain.StoreState) error {
@@ -224,6 +273,7 @@ func Run(
 			hasLiveSig bool
 			runErr     error
 		)
+		runStartedAt := nowFn().UTC()
 		if !headless && opts.AutoRelaunch && switchesUsed < opts.MaxSwitches {
 			liveSig, hasLiveSig, runErr = runInteractiveWithSignalWatch(
 				ctx,
@@ -231,6 +281,7 @@ func Run(
 				paths,
 				runID,
 				prepared.Account.Key,
+				activeModel,
 				opts.SignalPollInterval,
 				opts.SignalGraceDelay,
 				cmd.Stderr,
@@ -245,7 +296,7 @@ func Run(
 			return result, ctx.Err()
 		}
 
-		sig, hasSignal := resolveConsumedSwitchSignal(paths, runID, prepared.Account.Key, liveSig, hasLiveSig)
+		sig, hasSignal := resolveConsumedSwitchSignal(paths, runID, prepared.Account.Key, activeModel, liveSig, hasLiveSig)
 
 		if runErr == nil {
 			result.ExitCode = 0
@@ -259,8 +310,11 @@ func Run(
 		}
 
 		if !headless {
-			if opts.AutoRelaunch && switchesUsed < opts.MaxSwitches && hasSignal && sig.ToKey != "" && sig.ToKey != prepared.Account.Key {
-				nextAccount, args, switchesUsed = recordStopHookSwitch(&result, excluded, prepared.Account.Key, sig, args, opts.Isolate, false, switchesUsed)
+			if opts.AutoRelaunch && switchesUsed < opts.MaxSwitches && hasSignal && hook.IsEffectiveSwitchSignal(sig, prepared.Account.Key, activeModel) {
+				if sig.ToKey != prepared.Account.Key && nowFn().UTC().Sub(runStartedAt) >= interactiveExcludeResetDuration {
+					clear(excluded)
+				}
+				nextAccount, nextModel, args, switchesUsed = recordStopHookSwitch(&result, excluded, prepared.Account.Key, activeModel, sig, args, opts.Isolate, false, switchesUsed)
 				relaunchFromStop = true
 				relaunchPool = sig.Pool
 				pendingStopIdx = len(result.Switches) - 1
@@ -273,8 +327,8 @@ func Run(
 			return result, nil
 		}
 
-		if hasSignal && sig.ToKey != "" && sig.ToKey != prepared.Account.Key {
-			nextAccount, args, switchesUsed = recordStopHookSwitch(&result, excluded, prepared.Account.Key, sig, args, opts.Isolate, true, switchesUsed)
+		if hasSignal && hook.IsEffectiveSwitchSignal(sig, prepared.Account.Key, activeModel) {
+			nextAccount, nextModel, args, switchesUsed = recordStopHookSwitch(&result, excluded, prepared.Account.Key, activeModel, sig, args, opts.Isolate, true, switchesUsed)
 			relaunchFromStop = true
 			relaunchPool = sig.Pool
 			pendingStopIdx = len(result.Switches) - 1
@@ -297,16 +351,24 @@ func Run(
 			markHeadlessNeedsVerification(store.WithNoSync(ctx), st, prepared.Account.Key, switchAt)
 			reason = "headless verification required"
 		default:
-			markHeadlessCooldown(store.WithNoSync(ctx), st, prepared.Account.Key, opts.TargetPool, opts.Model, retryDur, switchAt)
+			markHeadlessCooldown(store.WithNoSync(ctx), st, prepared.Account.Key, opts.TargetPool, activeModel, retryDur, switchAt)
 		}
-		excluded[prepared.Account.Key] = true
+		if trigger == domain.SwitchTriggerQuota && len(effectiveModelChain) > 0 {
+			prevKey = prepared.Account.Key
+			prevModel = activeModel
+			forceSwitch = true
+		} else {
+			excluded[prepared.Account.Key] = true
+		}
 		nextAccount = ""
+		nextModel = ""
 		switchesUsed++
 		pending = &pendingSwitch{
-			fromKey: prepared.Account.Key,
-			reason:  reason,
-			trigger: "launcher_headless",
-			at:      switchAt,
+			fromKey:   prepared.Account.Key,
+			fromModel: activeModel,
+			reason:    reason,
+			trigger:   "launcher_headless",
+			at:        switchAt,
 		}
 	}
 }
@@ -363,8 +425,9 @@ func markHeadlessCooldown(
 				resetAt = &t
 			}
 		}
-		selector.MarkAccountCooldown(&acc, resetAt, "quota exhausted (headless)", s.Policy.CooldownDefault, now)
-		selector.MarkPoolExhausted(&acc, pool, acc.Health.CooldownUntil)
+		selector.MarkAccountPoolCooldown(&acc, pool, resetAt, "quota exhausted (headless)", s.Policy.CooldownDefault, now)
+		_, poolUntil := acc.EffectiveHealthForPool(pool, now)
+		selector.MarkPoolExhausted(&acc, pool, poolUntil)
 		s.Accounts[key] = acc
 		return nil
 	})
@@ -397,6 +460,7 @@ func runInteractiveWithSignalWatch(
 	paths platform.Paths,
 	runID string,
 	fromKey domain.AccountKey,
+	fromModel string,
 	pollInterval time.Duration,
 	graceDelay time.Duration,
 	stderr io.Writer,
@@ -427,7 +491,7 @@ func runInteractiveWithSignalWatch(
 			return domain.HookSwitchSignal{}, false, ctx.Err()
 		case <-ticker.C:
 			s, ok, _ := hook.ReadRunSwitchSignal(paths, runID)
-			if !ok || s.ToKey == "" || s.ToKey == fromKey {
+			if !ok || !hook.IsEffectiveSwitchSignal(s, fromKey, fromModel) {
 				continue
 			}
 			graceTimer := time.NewTimer(graceDelay)
@@ -443,7 +507,7 @@ func runInteractiveWithSignalWatch(
 				return domain.HookSwitchSignal{}, false, ctx.Err()
 			case <-graceTimer.C:
 			}
-			if refreshed, refOK, _ := hook.ReadRunSwitchSignal(paths, runID); refOK && refreshed.ToKey != "" && refreshed.ToKey != fromKey {
+			if refreshed, refOK, _ := hook.ReadRunSwitchSignal(paths, runID); refOK && hook.IsEffectiveSwitchSignal(refreshed, fromKey, fromModel) {
 				s = refreshed
 			}
 			if exitedEarly {
@@ -451,13 +515,20 @@ func runInteractiveWithSignalWatch(
 			}
 			terminateInteractiveChild(cmd, waitCh)
 			if stderr != nil {
+				triggerLabel := "Quota exhausted"
 				switch resolveSignalTrigger(s) {
 				case domain.SwitchTriggerAuth:
-					fmt.Fprintf(stderr, "\n[multi-anti] Auth/token expired on %s; switching to %s and continuing session...\n", fromKey, s.ToKey)
+					triggerLabel = "Auth/token expired"
 				case domain.SwitchTriggerVerification:
-					fmt.Fprintf(stderr, "\n[multi-anti] Verification required on %s; switching to %s and continuing session...\n", fromKey, s.ToKey)
+					triggerLabel = "Verification required"
+				}
+				switch {
+				case s.ToKey == fromKey && strings.TrimSpace(s.ToModel) != "":
+					fmt.Fprintf(stderr, "\n[multi-anti] %s on %s (%s); switching model to %s and continuing session...\n", triggerLabel, fromKey, fromModel, s.ToModel)
+				case strings.TrimSpace(s.ToModel) != "":
+					fmt.Fprintf(stderr, "\n[multi-anti] %s on %s; switching to %s (%s) and continuing session...\n", triggerLabel, fromKey, s.ToKey, s.ToModel)
 				default:
-					fmt.Fprintf(stderr, "\n[multi-anti] Quota exhausted on %s; switching to %s and continuing session...\n", fromKey, s.ToKey)
+					fmt.Fprintf(stderr, "\n[multi-anti] %s on %s; switching to %s and continuing session...\n", triggerLabel, fromKey, s.ToKey)
 				}
 			}
 			return s, true, nil
@@ -502,21 +573,26 @@ func resolveConsumedSwitchSignal(
 	paths platform.Paths,
 	runID string,
 	launchedKey domain.AccountKey,
+	launchedModel string,
 	liveSig domain.HookSwitchSignal,
 	hasLiveSig bool,
 ) (domain.HookSwitchSignal, bool) {
 	sig := liveSig
 	hasSignal := hasLiveSig
-	if !hasSignal {
-		if runSig, ok, _ := hook.ReadRunSwitchSignal(paths, runID); ok && runSig.ToKey != "" {
+	if hasSignal {
+		if runSig, ok, _ := hook.ReadRunSwitchSignal(paths, runID); ok && hook.IsEffectiveSwitchSignal(runSig, launchedKey, launchedModel) {
+			sig = runSig
+		}
+	} else {
+		if runSig, ok, _ := hook.ReadRunSwitchSignal(paths, runID); ok && hook.IsEffectiveSwitchSignal(runSig, launchedKey, launchedModel) {
 			sig = runSig
 			hasSignal = true
 		} else if latestSig, ok, _ := hook.ReadLatestSwitchSignal(paths); ok &&
 			(latestSig.FromKey == "" || latestSig.FromKey == launchedKey) {
-			if latestSig.ToKey != "" {
+			if hook.IsEffectiveSwitchSignal(latestSig, launchedKey, launchedModel) {
 				sig = latestSig
 				hasSignal = true
-			} else {
+			} else if latestSig.ToKey == "" {
 				_ = os.Remove(hook.LatestSignalPath(paths))
 			}
 		}
@@ -527,6 +603,9 @@ func resolveConsumedSwitchSignal(
 		if cid := strings.TrimSpace(sig.ConversationID); cid != "" {
 			_ = os.Remove(hook.SignalPath(paths, cid))
 		}
+		if prevCID := strings.TrimSpace(liveSig.ConversationID); prevCID != "" && prevCID != strings.TrimSpace(sig.ConversationID) {
+			_ = os.Remove(hook.SignalPath(paths, prevCID))
+		}
 	}
 	return sig, hasSignal
 }
@@ -535,21 +614,26 @@ func recordStopHookSwitch(
 	result *RunResult,
 	excluded map[domain.AccountKey]bool,
 	fromKey domain.AccountKey,
+	fromModel string,
 	sig domain.HookSwitchSignal,
 	args []string,
 	isolate bool,
 	headless bool,
 	switchesUsed int,
-) (domain.AccountKey, []string, int) {
-	excluded[fromKey] = true
+) (domain.AccountKey, string, []string, int) {
+	if sig.ToKey != fromKey {
+		excluded[fromKey] = true
+	}
 	result.Switches = append(result.Switches, domain.SwitchAuditEntry{
-		At:      sig.At,
-		Outcome: domain.OutcomeSwitched,
-		FromKey: fromKey,
-		ToKey:   sig.ToKey,
-		Pool:    sig.Pool,
-		Reason:  sig.Reason,
-		Trigger: "hook_stop",
+		At:        sig.At,
+		Outcome:   domain.OutcomeSwitched,
+		FromKey:   fromKey,
+		ToKey:     sig.ToKey,
+		FromModel: fromModel,
+		ToModel:   sig.ToModel,
+		Pool:      sig.Pool,
+		Reason:    sig.Reason,
+		Trigger:   "hook_stop",
 	})
 	if !isolate {
 		if headless {
@@ -558,7 +642,40 @@ func recordStopHookSwitch(
 			args = withInteractiveResumeArgs(args, sig.ConversationID)
 		}
 	}
-	return sig.ToKey, args, switchesUsed + 1
+	return sig.ToKey, sig.ToModel, args, switchesUsed + 1
+}
+
+func withModelArg(args []string, model string) []string {
+	cleanModel := strings.TrimSpace(model)
+	if cleanModel == "" {
+		return slices.Clone(args)
+	}
+	splitIdx := slices.Index(args, "--")
+	pre := args
+	var post []string
+	if splitIdx >= 0 {
+		pre = args[:splitIdx]
+		post = args[splitIdx:]
+	}
+	filtered := make([]string, 0, len(pre))
+	for i := 0; i < len(pre); i++ {
+		a := pre[i]
+		if a == "--model" {
+			if i+1 < len(pre) {
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "--model=") {
+			continue
+		}
+		filtered = append(filtered, a)
+	}
+	out := make([]string, 0, 2+len(filtered)+len(post))
+	out = append(out, "--model", cleanModel)
+	out = append(out, filtered...)
+	out = append(out, post...)
+	return out
 }
 
 type parsedResumeFlag struct {

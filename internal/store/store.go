@@ -180,6 +180,8 @@ func normalizeState(state *domain.StoreState) {
 		state.Accounts = make(map[domain.AccountKey]domain.Account)
 	}
 	state.Policy = backfillPolicy(state.Policy)
+	state.Policy.ModelChain = domain.NormalizeModelChain(state.Policy.ModelChain)
+	state.Policy.FallbackOrder = domain.FallbackOrder(strings.ToLower(strings.TrimSpace(string(state.Policy.FallbackOrder))))
 	if state.Policy.TargetPool == legacyPoolGeminiArgon {
 		state.Policy.TargetPool = domain.PoolGemini
 	}
@@ -217,7 +219,8 @@ func normalizeState(state *domain.StoreState) {
 
 func backfillPolicy(p domain.SelectionPolicy) domain.SelectionPolicy {
 	def := domain.DefaultSelectionPolicy()
-	if p == (domain.SelectionPolicy{}) {
+	if p.Mode == "" && p.TargetPool == "" && len(p.ModelChain) == 0 && p.FallbackOrder == "" &&
+		p.MinRemainingThreshold == 0 && p.CooldownDefault == 0 && p.RefreshSkew == 0 {
 		return def
 	}
 	if p.Mode == "" {
@@ -242,6 +245,9 @@ func validateState(state *domain.StoreState) error {
 	if state.Policy.TargetPool != "" && !state.Policy.TargetPool.IsValid() {
 		return fmt.Errorf("invalid target pool %q", state.Policy.TargetPool)
 	}
+	if !state.Policy.FallbackOrder.IsValid() {
+		return fmt.Errorf("invalid fallback_order %q", state.Policy.FallbackOrder)
+	}
 	if math.IsNaN(state.Policy.MinRemainingThreshold) || state.Policy.MinRemainingThreshold < 0 || state.Policy.MinRemainingThreshold > 1 {
 		return fmt.Errorf("invalid min_remaining_threshold %v", state.Policy.MinRemainingThreshold)
 	}
@@ -259,6 +265,11 @@ func validateState(state *domain.StoreState) error {
 		}
 		if !acc.Health.Status.IsValid() {
 			return fmt.Errorf("account %q has invalid health status %q", k, acc.Health.Status)
+		}
+		for p := range acc.PoolCooldowns {
+			if !p.IsValid() {
+				return fmt.Errorf("account %q has invalid pool_cooldowns key %q", k, p)
+			}
 		}
 	}
 	if state.NativeBackup != nil && state.NativeBackup.HadFile && strings.TrimSpace(state.NativeBackup.BackupPath) == "" {

@@ -185,11 +185,25 @@ func (h *Handler) HandleSessionStart(ctx context.Context, stdin []byte) ([]byte,
 		}
 	}
 
-	readyCount := countReadyAccounts(state, now)
+	modelChain, _ := resolveStopModelChain(state.Policy)
+	readyCount := countReadyAccounts(state, modelChain, now)
+	envModel := strings.TrimSpace(os.Getenv("MULTI_ANTI_MODEL"))
+	activeModel := envModel
+	if activeModel == "" {
+		activeModel = strings.TrimSpace(input.ModelName)
+	}
 
 	var md string
 	if acc, ok := state.Accounts[activeKey]; ok {
-		pool := acc.ResolveTargetPool(state.Policy.TargetPool, input.ModelName)
+		var pool domain.QuotaPool
+		switch {
+		case activeModel != "":
+			pool = acc.ResolveTargetPool(state.Policy.TargetPool, activeModel)
+		case len(modelChain) > 0:
+			pool = acc.ResolveTargetPool("", modelChain[0])
+		default:
+			pool = acc.ResolveTargetPool(state.Policy.TargetPool, "")
+		}
 		remStr := "quota n/a"
 		if acc.Quota != nil {
 			if rem, resetAt, hasPool := acc.Quota.PoolRemainingAt(pool, now); hasPool {
@@ -205,18 +219,21 @@ func (h *Handler) HandleSessionStart(ctx context.Context, stdin []byte) ([]byte,
 		eff := acc.Health.EffectiveStatus(now)
 		status := string(eff)
 		if eff == domain.HealthCooldown {
-			if rt, ok := domain.DescribeReset(acc.Health.CooldownUntil, now, time.UTC); ok && !rt.Due {
-				status = "cooldown " + rt.Compact
-			}
+			status = formatCooldownLabel(acc, state.Policy.MinRemainingThreshold, now)
 		}
-		md = fmt.Sprintf("**multi-anti** active: `%s` (%s, %s) | ready: %d/%d",
-			displayAccount(acc), status, remStr, readyCount, len(state.Accounts))
+		if envModel != "" {
+			md = fmt.Sprintf("**multi-anti** active: `%s` [%s] (%s, %s) | ready: %d/%d",
+				displayAccount(acc), envModel, status, remStr, readyCount, len(state.Accounts))
+		} else {
+			md = fmt.Sprintf("**multi-anti** active: `%s` (%s, %s) | ready: %d/%d",
+				displayAccount(acc), status, remStr, readyCount, len(state.Accounts))
+		}
 	} else {
 		md = fmt.Sprintf("**multi-anti** active: none selected | ready: %d/%d", readyCount, len(state.Accounts))
 	}
 
 	renderedTable := sanitizeMultiLine(h.renderStatusLine(state, activeKey, StatusLineInput{
-		Model: &StatusLineModel{ID: input.ModelName},
+		Model: &StatusLineModel{ID: activeModel},
 	}, now))
 	cacheCtx, cacheCancel := statusLineStoreContext(ctx)
 	_ = writeStatusLineCacheFile(cacheCtx, paths.StatusLineCacheFile(), renderedTable)
@@ -299,11 +316,36 @@ func readNativeTokenKey(paths platform.Paths) domain.AccountKey {
 	return id.Key
 }
 
-func countReadyAccounts(state domain.StoreState, now time.Time) int {
+func countReadyAccounts(state domain.StoreState, modelChain []string, now time.Time) int {
 	ready := 0
 	for _, acc := range state.Accounts {
 		if acc.Health.CanSelect(now) {
 			ready++
+			continue
+		}
+		if acc.Health.EffectiveStatus(now) != domain.HealthCooldown || len(acc.PoolCooldowns) == 0 {
+			continue
+		}
+		if len(modelChain) > 0 {
+			for _, m := range modelChain {
+				p := acc.ResolveTargetPool("", m)
+				if eff, _ := acc.EffectiveHealthForPool(p, now); eff != domain.HealthReady {
+					continue
+				}
+				if acc.Quota != nil {
+					if rem, _, has := acc.Quota.PoolRemainingAt(p, now); has && (rem <= 0 || rem < state.Policy.MinRemainingThreshold) {
+						continue
+					}
+				}
+				ready++
+				break
+			}
+			continue
+		}
+		if state.Policy.TargetPool != "" && state.Policy.TargetPool != domain.PoolOther {
+			if eff, _ := acc.EffectiveHealthForPool(state.Policy.TargetPool, now); eff == domain.HealthReady {
+				ready++
+			}
 		}
 	}
 	return ready

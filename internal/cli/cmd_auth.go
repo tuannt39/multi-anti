@@ -122,7 +122,7 @@ func (a *App) cmdLogin(ctx context.Context, args []string) int {
 	if *jsonOut {
 		view := ImportResultView{
 			ActiveKey: state.ActiveKey,
-			Imported:  []AccountView{buildAccountView(acc, state.ActiveKey, state.Policy.TargetPool, true, now, displayLoc)},
+			Imported:  []AccountView{buildAccountView(acc, state.ActiveKey, state.Policy.TargetPool, true, state.Policy.MinRemainingThreshold, now, displayLoc)},
 			Warnings:  warnings,
 		}
 		if err := writeJSON(a.stdout, view); err != nil {
@@ -492,7 +492,7 @@ func (a *App) cmdImport(ctx context.Context, args []string) int {
 		views := make([]AccountView, 0, len(importedKeys))
 		for _, k := range importedKeys {
 			if acc, ok := state.Accounts[k]; ok {
-				views = append(views, buildAccountView(acc, state.ActiveKey, state.Policy.TargetPool, true, now, displayLoc))
+				views = append(views, buildAccountView(acc, state.ActiveKey, state.Policy.TargetPool, true, state.Policy.MinRemainingThreshold, now, displayLoc))
 			}
 		}
 		view := ImportResultView{
@@ -722,6 +722,7 @@ func upsertAccount(s *domain.StoreState, id domain.AccountIdentity, creds domain
 	}
 
 	acc.Creds = creds
+	acc.PoolCooldowns = nil
 	acc.Health = domain.AccountHealth{
 		Status:    domain.HealthReady,
 		UpdatedAt: opts.Now,

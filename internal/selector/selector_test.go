@@ -807,6 +807,17 @@ func TestIsVerificationRequiredErrorAndMarkNeedsVerification(t *testing.T) {
 	if acc.Quota == nil || len(acc.Quota.Buckets) != 1 || acc.Quota.Buckets[0].RemainingFraction != 0.87 {
 		t.Fatalf("Quota unexpectedly modified after MarkAccountNeedsVerification: %+v", acc.Quota)
 	}
+
+	acc.PoolCooldowns = map[domain.QuotaPool]domain.PoolCooldown{
+		domain.PoolGemini: {Reason: "gemini 429", Until: &until, UpdatedAt: now},
+	}
+	MarkAccountCooldown(&acc, &until, "account-wide 429", 5*time.Minute, now)
+	if len(acc.PoolCooldowns) != 0 {
+		t.Fatalf("MarkAccountCooldown left stale PoolCooldowns: %+v", acc.PoolCooldowns)
+	}
+	if eff, _ := acc.EffectiveHealthForPool(domain.Pool3P, now); eff != domain.HealthCooldown {
+		t.Fatalf("EffectiveHealthForPool(3p) after account-wide cooldown = %q, want cooldown", eff)
+	}
 }
 
 func TestClassifySwitchError(t *testing.T) {
@@ -867,4 +878,185 @@ func TestClassifySwitchError(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEvaluateModelChainFallback(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 20, 16, 30, 0, 0, time.UTC)
+	orch := "gemini-pro-orchestrator-neon"
+	claude := "claude-opus-5-5-high"
+	chain := []string{orch, claude}
+	sel := NewDefaultSelector()
+
+	newThreeAccounts := func() domain.StoreState {
+		mk := func(email string, gem, p3 float64) domain.Account {
+			return makeSelectorAccount(email, 0, domain.AccountHealth{Status: domain.HealthReady}, nil,
+				domain.QuotaBucket{Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: gem},
+				domain.QuotaBucket{Pool: domain.Pool3P, Window: domain.Window5h, RemainingFraction: p3},
+			)
+		}
+		a1 := mk("acc1@example.com", 0.90, 1.00)
+		a2 := mk("acc2@example.com", 0.80, 1.00)
+		a3 := mk("acc3@example.com", 0.70, 1.00)
+		return domain.StoreState{
+			ActiveKey: a1.Key,
+			Policy:    domain.DefaultSelectionPolicy(),
+			Accounts: map[domain.AccountKey]domain.Account{
+				a1.Key: a1,
+				a2.Key: a2,
+				a3.Key: a3,
+			},
+		}
+	}
+
+	t.Run("model_then_account progresses through all 6 stages then reports earliest reset", func(t *testing.T) {
+		state := newThreeAccounts()
+		curKey := domain.AccountKey("acc1@example.com")
+		curModel := orch
+
+		wantSteps := []struct {
+			key   domain.AccountKey
+			model string
+			pool  domain.QuotaPool
+		}{
+			{"acc1@example.com", claude, domain.Pool3P},
+			{"acc2@example.com", orch, domain.PoolGemini},
+			{"acc2@example.com", claude, domain.Pool3P},
+			{"acc3@example.com", orch, domain.PoolGemini},
+			{"acc3@example.com", claude, domain.Pool3P},
+		}
+
+		for i, want := range wantSteps {
+			acc := state.Accounts[curKey]
+			pool := acc.ResolveTargetPool("", curModel)
+			resetAt := now.Add(time.Duration(60-i*10) * time.Minute)
+			MarkAccountPoolCooldown(&acc, pool, &resetAt, "429", 5*time.Minute, now)
+			state.Accounts[curKey] = acc
+
+			dec := sel.Evaluate(state, EvalRequest{
+				CurrentKey:    curKey,
+				CurrentModel:  curModel,
+				ModelChain:    chain,
+				FallbackOrder: domain.FallbackModelThenAccount,
+				ForceSwitch:   true,
+				Now:           now,
+			})
+			if dec.Outcome != domain.OutcomeSwitched || dec.ToKey != want.key || dec.ToModel != want.model || dec.Pool != want.pool {
+				t.Fatalf("step %d: got %+v, want ToKey=%q ToModel=%q Pool=%q", i+1, dec, want.key, want.model, want.pool)
+			}
+			curKey = dec.ToKey
+			curModel = dec.ToModel
+		}
+
+		acc3 := state.Accounts[curKey]
+		earliest := now.Add(10 * time.Minute)
+		MarkAccountPoolCooldown(&acc3, domain.Pool3P, &earliest, "429", 5*time.Minute, now)
+		state.Accounts[curKey] = acc3
+
+		finalDec := sel.Evaluate(state, EvalRequest{
+			CurrentKey:    curKey,
+			CurrentModel:  curModel,
+			ModelChain:    chain,
+			FallbackOrder: domain.FallbackModelThenAccount,
+			ForceSwitch:   true,
+			Now:           now,
+		})
+		if finalDec.Outcome != domain.OutcomeNoneReady || finalDec.EarliestReset == nil || !finalDec.EarliestReset.Equal(earliest) {
+			t.Fatalf("final step: got %+v, want OutcomeNoneReady with EarliestReset=%v", finalDec, earliest)
+		}
+	})
+
+	t.Run("account-wide needs_reauth and needs_verification skip Claude", func(t *testing.T) {
+		for _, mark := range []struct {
+			name string
+			fn   func(*domain.Account, string, time.Time)
+		}{
+			{"needs_reauth", MarkAccountNeedsReauth},
+			{"needs_verification", MarkAccountNeedsVerification},
+		} {
+			t.Run(mark.name, func(t *testing.T) {
+				state := newThreeAccounts()
+				a1 := state.Accounts["acc1@example.com"]
+				mark.fn(&a1, mark.name, now)
+				state.Accounts[a1.Key] = a1
+
+				dec := sel.Evaluate(state, EvalRequest{
+					CurrentKey:    a1.Key,
+					CurrentModel:  orch,
+					ModelChain:    chain,
+					FallbackOrder: domain.FallbackModelThenAccount,
+					ForceSwitch:   true,
+					Now:           now,
+				})
+				if dec.Outcome != domain.OutcomeSwitched || dec.ToKey != "acc2@example.com" || dec.ToModel != orch {
+					t.Fatalf("%s: got %+v, want acc2 with %s", mark.name, dec, orch)
+				}
+			})
+		}
+	})
+
+	t.Run("account_then_model exhausts gemini across all accounts before Claude", func(t *testing.T) {
+		state := newThreeAccounts()
+		a1 := state.Accounts["acc1@example.com"]
+		until := now.Add(time.Hour)
+		MarkAccountPoolCooldown(&a1, domain.PoolGemini, &until, "429", 5*time.Minute, now)
+		state.Accounts[a1.Key] = a1
+
+		dec := sel.Evaluate(state, EvalRequest{
+			CurrentKey:    a1.Key,
+			CurrentModel:  orch,
+			ModelChain:    chain,
+			FallbackOrder: domain.FallbackAccountThenModel,
+			ForceSwitch:   true,
+			Now:           now,
+		})
+		if dec.Outcome != domain.OutcomeSwitched || dec.ToKey != "acc2@example.com" || dec.ToModel != orch {
+			t.Fatalf("got %+v, want acc2 with %s", dec, orch)
+		}
+
+		for _, k := range []domain.AccountKey{"acc2@example.com", "acc3@example.com"} {
+			acc := state.Accounts[k]
+			MarkAccountPoolCooldown(&acc, domain.PoolGemini, &until, "429", 5*time.Minute, now)
+			state.Accounts[k] = acc
+		}
+		dec2 := sel.Evaluate(state, EvalRequest{
+			CurrentKey:    "acc3@example.com",
+			CurrentModel:  orch,
+			ModelChain:    chain,
+			FallbackOrder: domain.FallbackAccountThenModel,
+			ForceSwitch:   true,
+			Now:           now,
+		})
+		if dec2.Outcome != domain.OutcomeSwitched || dec2.ToModel != claude || dec2.Pool != domain.Pool3P {
+			t.Fatalf("got %+v, want fallback to Claude on 3p pool", dec2)
+		}
+	})
+
+	t.Run("initial selection prefers chain[0] and falls back to chain[1] when all gemini exhausted", func(t *testing.T) {
+		state := newThreeAccounts()
+		dec := sel.Evaluate(state, EvalRequest{
+			ModelChain:    chain,
+			FallbackOrder: domain.FallbackModelThenAccount,
+			ForceSwitch:   false,
+			Now:           now,
+		})
+		if dec.ToKey != "acc1@example.com" || dec.ToModel != orch {
+			t.Fatalf("initial pick = %+v, want acc1 with %s", dec, orch)
+		}
+
+		until := now.Add(time.Hour)
+		for k, acc := range state.Accounts {
+			MarkAccountPoolCooldown(&acc, domain.PoolGemini, &until, "429", 5*time.Minute, now)
+			state.Accounts[k] = acc
+		}
+		dec2 := sel.Evaluate(state, EvalRequest{
+			ModelChain:    chain,
+			FallbackOrder: domain.FallbackModelThenAccount,
+			ForceSwitch:   false,
+			Now:           now,
+		})
+		if dec2.ToModel != claude || dec2.Pool != domain.Pool3P {
+			t.Fatalf("fallback initial pick = %+v, want Claude on 3p", dec2)
+		}
+	})
 }

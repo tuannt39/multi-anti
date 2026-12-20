@@ -1,7 +1,7 @@
 package hook
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -23,6 +23,8 @@ import (
 
 const (
 	transcriptTailBytes     = 16 * 1024
+	transcriptHeadMaxBytes  = 256 * 1024
+	maxTranscriptHeadLines  = 16
 	stopHookDedupWindow     = 15 * time.Second
 	stopSwitchRefreshBudget = 4 * time.Second
 	maxReasonLen            = 160
@@ -53,12 +55,16 @@ func (h *Handler) HandleStop(ctx context.Context, stdin []byte) ([]byte, error) 
 	}
 
 	launchedKey := domain.AccountKey(strings.TrimSpace(os.Getenv("MULTI_ANTI_ACCOUNT")))
+	launchedModel := strings.TrimSpace(os.Getenv("MULTI_ANTI_MODEL"))
+	currentModel := resolveStopCurrentModel(input.ModelName)
+	failingModel := resolveFailingModel(input.ModelName, currentModel)
+	modelChain, fallbackOrder := resolveStopModelChain(state.Policy)
 	nativeID, nativeCreds, hasNative := readNativeToken(paths)
 	tokenKey := nativeID.Key
-	rootConvID := resolveRootConversationID(input.ConversationID, input.TranscriptPath)
+	rootConvID, confirmedRoot := resolveRootConversation(input.ConversationID, input.TranscriptPath)
 
-	if msg, alreadyAcc, skip := h.detectAlreadySwitched(paths, state, input, rootConvID, launchedKey, tokenKey, now); skip {
-		h.syncSkippedStopSwitch(stopCtx, paths, state, input, rootConvID, launchedKey, alreadyAcc, trigger, retryDur, errSnippet, now)
+	if msg, alreadyAcc, alreadyModel, skip := h.detectAlreadySwitched(paths, state, input, rootConvID, launchedKey, launchedModel, tokenKey, now); skip {
+		h.syncSkippedStopSwitch(stopCtx, paths, state, input, rootConvID, confirmedRoot, launchedKey, launchedModel, failingModel, alreadyAcc, alreadyModel, trigger, retryDur, errSnippet, now)
 		return marshalStopAllow(msg)
 	}
 
@@ -79,17 +85,30 @@ func (h *Handler) HandleStop(ctx context.Context, stdin []byte) ([]byte, error) 
 	if !ok {
 		return marshalStopAllow("")
 	}
-	markFailingAccountOnStop(&evalCur, evalState.Policy, input.ModelName, trigger, retryDur, errSnippet, now)
+	markFailingAccountOnStop(&evalCur, evalState.Policy, failingModel, trigger, retryDur, errSnippet, now)
 	usedAt := now
 	evalCur.LastUsedAt = &usedAt
 	evalState.Accounts[currentKey] = evalCur
 
 	decision := h.selector.Evaluate(evalState, selector.EvalRequest{
-		CurrentKey:  currentKey,
-		TargetModel: input.ModelName,
-		ForceSwitch: true,
-		Now:         now,
+		CurrentKey:    currentKey,
+		CurrentModel:  failingModel,
+		TargetModel:   input.ModelName,
+		ModelChain:    modelChain,
+		FallbackOrder: fallbackOrder,
+		ForceSwitch:   true,
+		Now:           now,
 	})
+
+	stayOnCurrent := decision.Outcome == domain.OutcomeSwitched &&
+		decision.ToKey == currentKey &&
+		launchedModel != "" &&
+		!IsEffectiveSwitchSignal(domain.HookSwitchSignal{
+			FromKey:   currentKey,
+			ToKey:     decision.ToKey,
+			FromModel: launchedModel,
+			ToModel:   decision.ToModel,
+		}, currentKey, launchedModel)
 
 	var (
 		targetAcc     domain.Account
@@ -97,8 +116,14 @@ func (h *Handler) HandleStop(ctx context.Context, stdin []byte) ([]byte, error) 
 		finalDecision = decision
 		switchOK      bool
 	)
-	if decision.Outcome == domain.OutcomeSwitched && decision.ToKey != "" {
-		targetAcc, encoded, finalDecision, switchOK = h.prepareStopSwitchTarget(stopCtx, evalState, currentKey, input.ModelName, decision, now)
+	if !stayOnCurrent && decision.Outcome == domain.OutcomeSwitched && decision.ToKey != "" {
+		if decision.ToKey == currentKey {
+			targetAcc = evalCur
+			finalDecision = decision
+			switchOK = true
+		} else {
+			targetAcc, encoded, finalDecision, switchOK = h.prepareStopSwitchTarget(stopCtx, evalState, currentKey, failingModel, input.ModelName, modelChain, fallbackOrder, decision, now)
+		}
 	}
 
 	var curAcc domain.Account
@@ -108,19 +133,24 @@ func (h *Handler) HandleStop(ctx context.Context, stdin []byte) ([]byte, error) 
 			return fmt.Errorf("account %q not found", currentKey)
 		}
 		mergeFresherNativeTokenForAccount(&cur, nativeID, nativeCreds, hasNative)
-		markFailingAccountOnStop(&cur, s.Policy, input.ModelName, trigger, retryDur, errSnippet, now)
+		markFailingAccountOnStop(&cur, s.Policy, failingModel, trigger, retryDur, errSnippet, now)
 		cur.LastUsedAt = &usedAt
 		s.Accounts[currentKey] = cur
 		curAcc = cur
 
+		if stayOnCurrent {
+			return nil
+		}
+
 		if !switchOK {
 			s.LastSwitch = &domain.SwitchAuditEntry{
-				At:      now,
-				Outcome: finalDecision.Outcome,
-				FromKey: currentKey,
-				Reason:  finalDecision.Reason,
-				Pool:    finalDecision.Pool,
-				Trigger: "hook_stop",
+				At:        now,
+				Outcome:   finalDecision.Outcome,
+				FromKey:   currentKey,
+				FromModel: currentModel,
+				Reason:    finalDecision.Reason,
+				Pool:      finalDecision.Pool,
+				Trigger:   "hook_stop",
 			}
 			return nil
 		}
@@ -129,7 +159,7 @@ func (h *Handler) HandleStop(ctx context.Context, stdin []byte) ([]byte, error) 
 		if !exists {
 			return fmt.Errorf("target account %q missing", targetAcc.Key)
 		}
-		if os.Getenv("MULTI_ANTI_ISOLATED") != "1" {
+		if targetAcc.Key != currentKey && os.Getenv("MULTI_ANTI_ISOLATED") != "1" {
 			if err := platform.WriteFileAtomicNoSyncContext(stopCtx, paths.NativeAgyTokenPath(), encoded, true); err != nil {
 				return err
 			}
@@ -138,18 +168,32 @@ func (h *Handler) HandleStop(ctx context.Context, stdin []byte) ([]byte, error) 
 		s.Accounts[targetAcc.Key] = target
 		s.ActiveKey = targetAcc.Key
 		s.LastSwitch = &domain.SwitchAuditEntry{
-			At:      now,
-			Outcome: domain.OutcomeSwitched,
-			FromKey: currentKey,
-			ToKey:   targetAcc.Key,
-			Reason:  finalDecision.Reason,
-			Pool:    finalDecision.Pool,
-			Trigger: "hook_stop",
+			At:        now,
+			Outcome:   domain.OutcomeSwitched,
+			FromKey:   currentKey,
+			ToKey:     targetAcc.Key,
+			FromModel: currentModel,
+			ToModel:   finalDecision.ToModel,
+			Reason:    finalDecision.Reason,
+			Pool:      finalDecision.Pool,
+			Trigger:   "hook_stop",
 		}
 		return nil
 	})
 	if err != nil {
 		return marshalStopAllow("")
+	}
+
+	if stayOnCurrent {
+		h.writeStatusLineCacheBestEffort(stopCtx, updatedState, currentKey, StatusLineInput{
+			Model: &StatusLineModel{ID: launchedModel},
+		}, now)
+		poolLabel := string(curAcc.ResolveTargetPool(updatedState.Policy.TargetPool, failingModel))
+		if poolLabel == "" {
+			poolLabel = "quota"
+		}
+		return marshalStopAllow(fmt.Sprintf("multi-anti: staying on %s (%s); %s pool in cooldown",
+			displayAccount(curAcc), launchedModel, poolLabel))
 	}
 
 	if !switchOK {
@@ -164,22 +208,94 @@ func (h *Handler) HandleStop(ctx context.Context, stdin []byte) ([]byte, error) 
 	case domain.SwitchTriggerVerification:
 		signalReason = "verification required: " + signalReason
 	}
-	_ = WriteSwitchSignal(paths, domain.HookSwitchSignal{
+	writeStopSwitchSignal(paths, domain.HookSwitchSignal{
 		ConversationID: rootConvID,
 		FromKey:        currentKey,
 		ToKey:          targetAcc.Key,
+		FromModel:      currentModel,
+		ToModel:        finalDecision.ToModel,
 		Pool:           finalDecision.Pool,
 		Trigger:        trigger,
 		Reason:         signalReason,
 		At:             now,
-	})
+	}, confirmedRoot)
 
+	cacheModel := finalDecision.ToModel
+	if cacheModel == "" {
+		cacheModel = input.ModelName
+	}
 	h.writeStatusLineCacheBestEffort(stopCtx, updatedState, targetAcc.Key, StatusLineInput{
-		Model: &StatusLineModel{ID: input.ModelName},
+		Model: &StatusLineModel{ID: cacheModel},
 	}, now)
 
+	if targetAcc.Key == currentKey && finalDecision.ToModel != "" {
+		return marshalStopAllow(fmt.Sprintf("multi-anti switched model on %s to %s (%s)",
+			displayAccount(curAcc), finalDecision.ToModel, signalReason))
+	}
+	if finalDecision.ToModel != "" {
+		return marshalStopAllow(fmt.Sprintf("multi-anti switched from %s to %s [%s] (%s)",
+			displayAccount(curAcc), displayAccount(targetAcc), finalDecision.ToModel, signalReason))
+	}
 	return marshalStopAllow(fmt.Sprintf("multi-anti switched from %s to %s (%s)",
 		displayAccount(curAcc), displayAccount(targetAcc), signalReason))
+}
+
+func resolveStopModelChain(policy domain.SelectionPolicy) ([]string, domain.FallbackOrder) {
+	rawChain := strings.TrimSpace(os.Getenv("MULTI_ANTI_MODEL_CHAIN"))
+	if strings.EqualFold(rawChain, "none") {
+		return nil, ""
+	}
+	if rawChain != "" {
+		chain := domain.NormalizeModelChain(strings.Split(rawChain, ","))
+		order := domain.FallbackOrder(strings.ToLower(strings.TrimSpace(os.Getenv("MULTI_ANTI_FALLBACK_ORDER"))))
+		if order == "" || !order.IsValid() {
+			order = policy.FallbackOrder
+		}
+		return chain, order
+	}
+	return domain.NormalizeModelChain(policy.ModelChain), policy.FallbackOrder
+}
+
+func resolveStopCurrentModel(inputModel string) string {
+	if envModel := strings.TrimSpace(os.Getenv("MULTI_ANTI_MODEL")); envModel != "" {
+		return envModel
+	}
+	return strings.TrimSpace(inputModel)
+}
+
+func resolveFailingModel(inputModel, currentModel string) string {
+	if m := strings.TrimSpace(inputModel); m != "" {
+		return m
+	}
+	return strings.TrimSpace(currentModel)
+}
+
+func (h *Handler) matchReusableSignal(
+	state domain.StoreState,
+	sig domain.HookSwitchSignal,
+	input HookInput,
+	launchedKey domain.AccountKey,
+	launchedModel string,
+	now time.Time,
+) (string, domain.Account, string, bool) {
+	if !IsEffectiveSwitchSignal(sig, launchedKey, launchedModel) {
+		return "", domain.Account{}, "", false
+	}
+	targetModel := strings.TrimSpace(sig.ToModel)
+	if targetModel == "" {
+		targetModel = input.ModelName
+	}
+	if sig.ToKey == launchedKey && targetModel != "" && strings.EqualFold(strings.TrimSpace(input.ModelName), targetModel) {
+		return "", domain.Account{}, "", false
+	}
+	tokAcc, exists := h.canReuseSwitchedTarget(state, sig.ToKey, targetModel, now)
+	if !exists {
+		return "", domain.Account{}, "", false
+	}
+	if sig.ToKey == launchedKey && sig.ToModel != "" {
+		return fmt.Sprintf("multi-anti: already switched model on %s to %s", displayAccount(tokAcc), sig.ToModel), tokAcc, sig.ToModel, true
+	}
+	return fmt.Sprintf("multi-anti: already switched to %s", displayAccount(tokAcc)), tokAcc, sig.ToModel, true
 }
 
 func (h *Handler) detectAlreadySwitched(
@@ -188,19 +304,29 @@ func (h *Handler) detectAlreadySwitched(
 	input HookInput,
 	rootConvID string,
 	launchedKey domain.AccountKey,
+	launchedModel string,
 	tokenKey domain.AccountKey,
 	now time.Time,
-) (string, domain.Account, bool) {
+) (string, domain.Account, string, bool) {
 	isolated := os.Getenv("MULTI_ANTI_ISOLATED") == "1"
+	if runID := strings.TrimSpace(os.Getenv("MULTI_ANTI_RUN_ID")); runID != "" {
+		if sig, ok, _ := ReadRunSwitchSignal(paths, runID); ok &&
+			!sig.At.IsZero() && now.Sub(sig.At) >= 0 && now.Sub(sig.At) <= stopHookDedupWindow {
+			if msg, tokAcc, toModel, matched := h.matchReusableSignal(state, sig, input, launchedKey, launchedModel, now); matched {
+				return msg, tokAcc, toModel, true
+			}
+		}
+	}
+
 	if !isolated && launchedKey != "" && tokenKey != "" && tokenKey != launchedKey {
 		if tokAcc, ok := h.canReuseSwitchedTarget(state, tokenKey, input.ModelName, now); ok {
-			return fmt.Sprintf("multi-anti: already switched to %s", displayAccount(tokAcc)), tokAcc, true
+			return fmt.Sprintf("multi-anti: already switched to %s", displayAccount(tokAcc)), tokAcc, "", true
 		}
 	}
 
 	if !isolated && tokenKey != "" && state.ActiveKey != "" && tokenKey != state.ActiveKey {
 		if tokAcc, ok := h.canReuseSwitchedTarget(state, tokenKey, input.ModelName, now); ok {
-			return fmt.Sprintf("multi-anti: already switched to %s", displayAccount(tokAcc)), tokAcc, true
+			return fmt.Sprintf("multi-anti: already switched to %s", displayAccount(tokAcc)), tokAcc, "", true
 		}
 	}
 
@@ -212,17 +338,16 @@ func (h *Handler) detectAlreadySwitched(
 		cids = append(cids, in)
 	}
 	for _, cid := range cids {
-		if sig, ok, _ := ReadSwitchSignal(paths, cid); ok && sig.ToKey != "" {
-			if tokAcc, exists := h.canReuseSwitchedTarget(state, sig.ToKey, input.ModelName, now); exists {
-				if (isolated && launchedKey != "" && sig.ToKey != launchedKey) ||
-					(!isolated && tokenKey == sig.ToKey && !sig.At.IsZero() && now.Sub(sig.At) >= 0 && now.Sub(sig.At) <= stopHookDedupWindow) {
-					return fmt.Sprintf("multi-anti: already switched to %s", displayAccount(tokAcc)), tokAcc, true
+		if sig, ok, _ := ReadSwitchSignal(paths, cid); ok {
+			if isolated || (tokenKey == sig.ToKey && !sig.At.IsZero() && now.Sub(sig.At) >= 0 && now.Sub(sig.At) <= stopHookDedupWindow) {
+				if msg, tokAcc, toModel, matched := h.matchReusableSignal(state, sig, input, launchedKey, launchedModel, now); matched {
+					return msg, tokAcc, toModel, true
 				}
 			}
 		}
 	}
 
-	return "", domain.Account{}, false
+	return "", domain.Account{}, "", false
 }
 
 func (h *Handler) canReuseSwitchedTarget(state domain.StoreState, key domain.AccountKey, modelName string, now time.Time) (domain.Account, bool) {
@@ -230,11 +355,16 @@ func (h *Handler) canReuseSwitchedTarget(state domain.StoreState, key domain.Acc
 		return domain.Account{}, false
 	}
 	acc, ok := state.Accounts[key]
-	if !ok || !acc.Health.CanSelect(now) {
+	if !ok {
+		return domain.Account{}, false
+	}
+	pool := acc.ResolveTargetPool(state.Policy.TargetPool, modelName)
+	if eff, _ := acc.EffectiveHealthForPool(pool, now); eff != domain.HealthReady {
 		return domain.Account{}, false
 	}
 	ranked := h.selector.Rank(state, selector.EvalRequest{
 		CurrentKey:  state.ActiveKey,
+		TargetPool:  pool,
 		TargetModel: modelName,
 		Now:         now,
 	})
@@ -260,8 +390,9 @@ func markFailingAccountOnStop(acc *domain.Account, policy domain.SelectionPolicy
 func markAccountQuotaCooldown(acc *domain.Account, policy domain.SelectionPolicy, modelName string, retryDur *time.Duration, cooldownReason string, now time.Time) {
 	pool := acc.ResolveTargetPool(policy.TargetPool, modelName)
 	resetAt := resolveCooldownDeadline(*acc, pool, retryDur, now)
-	selector.MarkAccountCooldown(acc, resetAt, cooldownReason, policy.CooldownDefault, now)
-	selector.MarkPoolExhausted(acc, pool, acc.Health.CooldownUntil)
+	selector.MarkAccountPoolCooldown(acc, pool, resetAt, cooldownReason, policy.CooldownDefault, now)
+	_, poolUntil := acc.EffectiveHealthForPool(pool, now)
+	selector.MarkPoolExhausted(acc, pool, poolUntil)
 }
 
 func (h *Handler) syncSkippedStopSwitch(
@@ -270,36 +401,58 @@ func (h *Handler) syncSkippedStopSwitch(
 	state domain.StoreState,
 	input HookInput,
 	rootConvID string,
+	confirmedRoot bool,
 	launchedKey domain.AccountKey,
+	launchedModel string,
+	failingModel string,
 	targetAcc domain.Account,
+	alreadyModel string,
 	trigger domain.SwitchTrigger,
 	retryDur *time.Duration,
 	errSnippet string,
 	now time.Time,
 ) {
-	if launchedKey != "" && targetAcc.Key != "" && targetAcc.Key != launchedKey {
-		if acc, ok := state.Accounts[launchedKey]; ok && acc.Health.EffectiveStatus(now) == domain.HealthReady {
-			_, _ = h.store.Update(ctx, func(s *domain.StoreState) error {
-				cur, exists := s.Accounts[launchedKey]
-				if !exists || cur.Health.EffectiveStatus(now) != domain.HealthReady {
+	effectiveSwitch := targetAcc.Key != "" && (targetAcc.Key != launchedKey || (alreadyModel != "" && !strings.EqualFold(alreadyModel, launchedModel)))
+	if launchedKey != "" && effectiveSwitch {
+		if acc, ok := state.Accounts[launchedKey]; ok {
+			failingPool := acc.ResolveTargetPool(state.Policy.TargetPool, failingModel)
+			if eff, _ := acc.EffectiveHealthForPool(failingPool, now); eff == domain.HealthReady {
+				_, _ = h.store.Update(ctx, func(s *domain.StoreState) error {
+					cur, exists := s.Accounts[launchedKey]
+					if !exists {
+						return nil
+					}
+					p := cur.ResolveTargetPool(s.Policy.TargetPool, failingModel)
+					if e, _ := cur.EffectiveHealthForPool(p, now); e != domain.HealthReady {
+						return nil
+					}
+					markFailingAccountOnStop(&cur, s.Policy, failingModel, trigger, retryDur, errSnippet, now)
+					s.Accounts[launchedKey] = cur
 					return nil
-				}
-				markFailingAccountOnStop(&cur, s.Policy, input.ModelName, trigger, retryDur, errSnippet, now)
-				s.Accounts[launchedKey] = cur
-				return nil
-			})
+				})
+			}
 		}
 	}
-	if strings.TrimSpace(os.Getenv("MULTI_ANTI_RUN_ID")) != "" && targetAcc.Key != "" && targetAcc.Key != launchedKey {
-		_ = WriteSwitchSignal(paths, domain.HookSwitchSignal{
+	if strings.TrimSpace(os.Getenv("MULTI_ANTI_RUN_ID")) != "" && effectiveSwitch {
+		reason := "already switched to " + displayAccount(targetAcc)
+		if targetAcc.Key == launchedKey && alreadyModel != "" {
+			reason = "already switched model to " + alreadyModel
+		}
+		targetPoolModel := alreadyModel
+		if targetPoolModel == "" {
+			targetPoolModel = input.ModelName
+		}
+		writeStopSwitchSignal(paths, domain.HookSwitchSignal{
 			ConversationID: rootConvID,
 			FromKey:        launchedKey,
 			ToKey:          targetAcc.Key,
-			Pool:           targetAcc.ResolveTargetPool(state.Policy.TargetPool, input.ModelName),
+			FromModel:      launchedModel,
+			ToModel:        alreadyModel,
+			Pool:           targetAcc.ResolveTargetPool(state.Policy.TargetPool, targetPoolModel),
 			Trigger:        trigger,
-			Reason:         "already switched to " + displayAccount(targetAcc),
+			Reason:         reason,
 			At:             now,
-		})
+		}, confirmedRoot)
 	}
 }
 
@@ -307,7 +460,10 @@ func (h *Handler) prepareStopSwitchTarget(
 	ctx context.Context,
 	state domain.StoreState,
 	currentKey domain.AccountKey,
+	currentModel string,
 	modelName string,
+	modelChain []string,
+	fallbackOrder domain.FallbackOrder,
 	initialDecision domain.SwitchDecision,
 	now time.Time,
 ) (domain.Account, []byte, domain.SwitchDecision, bool) {
@@ -323,7 +479,7 @@ func (h *Handler) prepareStopSwitchTarget(
 		acc, ok := state.Accounts[decision.ToKey]
 		if !ok {
 			excluded[decision.ToKey] = true
-			decision = h.evaluateNext(state, currentKey, modelName, excluded, now)
+			decision = h.evaluateNext(state, currentKey, currentModel, modelName, modelChain, fallbackOrder, excluded, now)
 			continue
 		}
 
@@ -340,12 +496,12 @@ func (h *Handler) prepareStopSwitchTarget(
 					}
 					state = latestState
 				}
-				decision = h.evaluateNext(state, currentKey, modelName, excluded, now)
+				decision = h.evaluateNext(state, currentKey, currentModel, modelName, modelChain, fallbackOrder, excluded, now)
 				continue
 			}
 			if !quota.CanStageWithoutRefresh(creds, refreshErr) {
 				excluded[acc.Key] = true
-				decision = h.evaluateNext(state, currentKey, modelName, excluded, now)
+				decision = h.evaluateNext(state, currentKey, currentModel, modelName, modelChain, fallbackOrder, excluded, now)
 				continue
 			}
 			if refreshErr == nil {
@@ -357,7 +513,7 @@ func (h *Handler) prepareStopSwitchTarget(
 		encoded, err := oauth.EncodeVerifiedAgyToken(acc, creds)
 		if err != nil {
 			excluded[acc.Key] = true
-			decision = h.evaluateNext(state, currentKey, modelName, excluded, now)
+			decision = h.evaluateNext(state, currentKey, currentModel, modelName, modelChain, fallbackOrder, excluded, now)
 			continue
 		}
 		return acc, encoded, decision, true
@@ -369,16 +525,22 @@ func (h *Handler) prepareStopSwitchTarget(
 func (h *Handler) evaluateNext(
 	state domain.StoreState,
 	currentKey domain.AccountKey,
+	currentModel string,
 	modelName string,
+	modelChain []string,
+	fallbackOrder domain.FallbackOrder,
 	excluded map[domain.AccountKey]bool,
 	now time.Time,
 ) domain.SwitchDecision {
 	return h.selector.Evaluate(state, selector.EvalRequest{
-		CurrentKey:  currentKey,
-		TargetModel: modelName,
-		ForceSwitch: true,
-		ExcludeKeys: excluded,
-		Now:         now,
+		CurrentKey:    currentKey,
+		CurrentModel:  currentModel,
+		TargetModel:   modelName,
+		ModelChain:    modelChain,
+		FallbackOrder: fallbackOrder,
+		ForceSwitch:   true,
+		ExcludeKeys:   excluded,
+		Now:           now,
 	})
 }
 
@@ -600,64 +762,99 @@ func marshalStopAllow(reason string) ([]byte, error) {
 
 var subagentSenderPattern = regexp.MustCompile(`\bsender=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b`)
 
-func resolveRootConversationID(conversationID, transcriptPath string) string {
+func writeStopSwitchSignal(paths platform.Paths, sig domain.HookSwitchSignal, confirmedRoot bool) {
+	var replacedConvID string
+	if runID := strings.TrimSpace(os.Getenv("MULTI_ANTI_RUN_ID")); runID != "" {
+		if existing, ok, _ := ReadRunSwitchSignal(paths, runID); ok &&
+			existing.FromKey != "" && existing.FromKey == sig.FromKey &&
+			strings.TrimSpace(existing.ConversationID) != "" &&
+			IsEffectiveSwitchSignal(existing, existing.FromKey, existing.FromModel) {
+			existingCID := strings.TrimSpace(existing.ConversationID)
+			incomingCID := strings.TrimSpace(sig.ConversationID)
+			sameTarget := existing.ToKey == sig.ToKey && strings.EqualFold(strings.TrimSpace(existing.ToModel), strings.TrimSpace(sig.ToModel))
+			if sameTarget && (existingCID == incomingCID || !confirmedRoot) {
+				return
+			}
+			if !confirmedRoot && existingCID != "" && existingCID != incomingCID {
+				sig.ConversationID = existingCID
+			} else if existingCID != incomingCID && confirmedRoot {
+				replacedConvID = existingCID
+			}
+		}
+	}
+	if err := WriteSwitchSignal(paths, sig); err == nil && replacedConvID != "" {
+		_ = os.Remove(SignalPath(paths, replacedConvID))
+	}
+}
+
+func resolveRootConversation(conversationID, transcriptPath string) (string, bool) {
 	curID := strings.TrimSpace(conversationID)
 	curPath := strings.TrimSpace(transcriptPath)
 	if curID == "" || curPath == "" {
-		return curID
+		return curID, false
 	}
 
 	visited := map[string]bool{curID: true}
 	for range 8 {
-		firstLine := readFirstTranscriptLine(curPath, transcriptTailBytes)
-		if firstLine == "" {
-			return curID
+		parentID, isUserRoot := inspectTranscriptHead(curPath)
+		if isUserRoot {
+			return curID, true
 		}
-		var step0 struct {
-			Source  string `json:"source"`
-			Content string `json:"content"`
-		}
-		if err := json.Unmarshal([]byte(firstLine), &step0); err != nil {
-			return curID
-		}
-		if !strings.EqualFold(strings.TrimSpace(step0.Source), "SYSTEM") {
-			return curID
-		}
-		m := subagentSenderPattern.FindStringSubmatch(step0.Content)
-		if len(m) != 2 {
-			return curID
-		}
-		parentID := m[1]
-		if visited[parentID] {
-			return curID
+		if parentID == "" || visited[parentID] {
+			return curID, false
 		}
 		visited[parentID] = true
 		nextPath := replaceConversationPathSegment(curPath, curID, parentID)
 		curID = parentID
 		if nextPath == "" {
-			return curID
+			return curID, false
 		}
 		if _, err := os.Stat(nextPath); err != nil {
-			return curID
+			return curID, false
 		}
 		curPath = nextPath
 	}
-	return curID
+	return curID, false
 }
 
-func readFirstTranscriptLine(path string, maxBytes int64) string {
+func inspectTranscriptHead(path string) (parentID string, isUserRoot bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	defer f.Close()
 
-	buf, err := io.ReadAll(io.LimitReader(f, maxBytes))
-	if err != nil || len(buf) == 0 {
-		return ""
+	reader := bufio.NewReaderSize(io.LimitReader(f, transcriptHeadMaxBytes), 8*1024)
+	seenLines := 0
+	for seenLines < maxTranscriptHeadLines {
+		rawLine, readErr := reader.ReadBytes('\n')
+		line := strings.TrimSpace(string(rawLine))
+		if line != "" {
+			seenLines++
+			var step struct {
+				Source  string `json:"source"`
+				Content string `json:"content"`
+			}
+			if err := json.Unmarshal([]byte(line), &step); err != nil {
+				return "", false
+			}
+			switch strings.ToUpper(strings.TrimSpace(step.Source)) {
+			case "SYSTEM_SDK":
+			case "SYSTEM":
+				if m := subagentSenderPattern.FindStringSubmatch(step.Content); len(m) == 2 {
+					return m[1], false
+				}
+			case "USER_EXPLICIT":
+				return "", true
+			default:
+				return "", false
+			}
+		}
+		if readErr != nil {
+			break
+		}
 	}
-	line, _, _ := bytes.Cut(buf, []byte{'\n'})
-	return strings.TrimSpace(string(line))
+	return "", false
 }
 
 func replaceConversationPathSegment(path, fromID, toID string) string {

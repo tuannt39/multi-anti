@@ -27,6 +27,11 @@ type PrepareOptions struct {
 	Account              domain.AccountKey
 	Model                string
 	TargetPool           domain.QuotaPool
+	ModelChain           []string
+	FallbackOrder        domain.FallbackOrder
+	CurrentKey           domain.AccountKey
+	CurrentModel         string
+	ForceSwitch          bool
 	Isolate              bool
 	NoRefresh            bool
 	FallbackOnIneligible bool
@@ -35,9 +40,10 @@ type PrepareOptions struct {
 	Now                  time.Time
 }
 
-// PreparedLaunch describes the selected account, staged token location, and child environment.
+// PreparedLaunch describes the selected account, model, staged token location, and child environment.
 type PreparedLaunch struct {
 	Account         domain.Account
+	Model           string
 	Decision        domain.SwitchDecision
 	Env             []string
 	HomeOverride    string
@@ -117,7 +123,7 @@ func PrepareLaunch(
 		return PreparedLaunch{}, err
 	}
 
-	stagedPath, homeOverride, childEnv, err := stageLaunchProfile(launchCtx, st.Paths(), chosen, encodedToken, opts, refreshedQuotas, now)
+	stagedPath, homeOverride, childEnv, err := stageLaunchProfile(launchCtx, st.Paths(), chosen, decision.ToModel, encodedToken, opts, refreshedQuotas, now)
 	if err != nil {
 		return PreparedLaunch{}, err
 	}
@@ -138,13 +144,15 @@ func PrepareLaunch(
 		s.ActiveKey = chosen.Key
 		if decision.Outcome == domain.OutcomeSwitched {
 			s.LastSwitch = &domain.SwitchAuditEntry{
-				At:      now,
-				Outcome: decision.Outcome,
-				FromKey: decision.FromKey,
-				ToKey:   chosen.Key,
-				Reason:  decision.Reason,
-				Pool:    decision.Pool,
-				Trigger: "launcher",
+				At:        now,
+				Outcome:   decision.Outcome,
+				FromKey:   decision.FromKey,
+				ToKey:     chosen.Key,
+				FromModel: opts.CurrentModel,
+				ToModel:   decision.ToModel,
+				Reason:    decision.Reason,
+				Pool:      decision.Pool,
+				Trigger:   "launcher",
 			}
 		}
 		return nil
@@ -156,6 +164,7 @@ func PrepareLaunch(
 
 	return PreparedLaunch{
 		Account:         chosen,
+		Model:           decision.ToModel,
 		Decision:        decision,
 		Env:             childEnv,
 		HomeOverride:    homeOverride,
@@ -208,27 +217,37 @@ func selectLaunchCandidate(
 	if explicitKey != "" {
 		maxAttempts++
 	}
+	targetModel := strings.TrimSpace(opts.Model)
+	curKey := opts.CurrentKey
+	if curKey == "" {
+		curKey = state.ActiveKey
+	}
 	var decision domain.SwitchDecision
 	for range maxAttempts {
 		var chosen domain.Account
 		if explicitKey != "" {
 			var retryFallback bool
 			var pickErr error
-			chosen, decision, retryFallback, pickErr = pickExplicitLaunchCandidate(sel, state, explicitKey, excluded, opts, now)
+			chosen, decision, retryFallback, pickErr = pickExplicitLaunchCandidate(sel, state, explicitKey, targetModel, excluded, opts, now)
 			if pickErr != nil {
 				return domain.Account{}, domain.SwitchDecision{}, nil, pickErr
 			}
 			if retryFallback {
 				explicitKey = ""
+				targetModel = ""
 				continue
 			}
 		} else {
 			decision = sel.Evaluate(state, selector.EvalRequest{
-				CurrentKey:  state.ActiveKey,
-				TargetPool:  opts.TargetPool,
-				TargetModel: opts.Model,
-				ExcludeKeys: excluded,
-				Now:         now,
+				CurrentKey:    curKey,
+				CurrentModel:  opts.CurrentModel,
+				TargetPool:    opts.TargetPool,
+				TargetModel:   targetModel,
+				ModelChain:    opts.ModelChain,
+				FallbackOrder: opts.FallbackOrder,
+				ForceSwitch:   opts.ForceSwitch,
+				ExcludeKeys:   excluded,
+				Now:           now,
 			})
 			if decision.Outcome == domain.OutcomeNoneReady || decision.ToKey == "" {
 				return domain.Account{}, decision, nil, formatNoReadyError(decision, now)
@@ -249,6 +268,7 @@ func selectLaunchCandidate(
 				}
 				excluded[chosen.Key] = true
 				explicitKey = ""
+				targetModel = ""
 				var loadErr error
 				state, loadErr = st.Load(launchCtx)
 				if loadErr != nil {
@@ -262,6 +282,7 @@ func selectLaunchCandidate(
 				}
 				excluded[chosen.Key] = true
 				explicitKey = ""
+				targetModel = ""
 				continue
 			}
 			if refreshErr == nil {
@@ -283,6 +304,7 @@ func pickExplicitLaunchCandidate(
 	sel selector.Selector,
 	state domain.StoreState,
 	explicitKey domain.AccountKey,
+	targetModel string,
 	excluded map[domain.AccountKey]bool,
 	opts PrepareOptions,
 	now time.Time,
@@ -305,23 +327,27 @@ func pickExplicitLaunchCandidate(
 	if state.ActiveKey != "" && state.ActiveKey != acc.Key {
 		outcome = domain.OutcomeSwitched
 	}
+	chain := domain.NormalizeModelChain(opts.ModelChain)
 	if opts.FallbackOnIneligible {
-		ranked := sel.Rank(state, selector.EvalRequest{
-			CurrentKey:  state.ActiveKey,
-			TargetPool:  opts.TargetPool,
-			TargetModel: opts.Model,
-			ExcludeKeys: excluded,
-			Now:         now,
-		})
-		var score selector.CandidateScore
-		var found bool
-		for _, c := range ranked {
-			if c.Key == explicitKey {
-				score = c
-				found = true
-				break
+		if targetModel == "" && len(chain) > 0 {
+			for _, m := range chain {
+				p := acc.ResolveTargetPool("", m)
+				if sc, found := findRankedAccount(sel, state, explicitKey, p, m, excluded, now); found && sc.Eligible {
+					return acc, domain.SwitchDecision{
+						Outcome:            outcome,
+						FromKey:            state.ActiveKey,
+						ToKey:              acc.Key,
+						ToModel:            m,
+						Reason:             "explicit account selected",
+						CandidateRemaining: sc.Remaining,
+						Pool:               p,
+					}, false, nil
+				}
 			}
+			excluded[explicitKey] = true
+			return domain.Account{}, domain.SwitchDecision{}, true, nil
 		}
+		score, found := findRankedAccount(sel, state, explicitKey, opts.TargetPool, targetModel, excluded, now)
 		if !found || !score.Eligible {
 			excluded[explicitKey] = true
 			return domain.Account{}, domain.SwitchDecision{}, true, nil
@@ -330,9 +356,10 @@ func pickExplicitLaunchCandidate(
 			Outcome:            outcome,
 			FromKey:            state.ActiveKey,
 			ToKey:              acc.Key,
+			ToModel:            targetModel,
 			Reason:             "explicit account selected",
 			CandidateRemaining: score.Remaining,
-			Pool:               state.ResolveTargetPool(opts.TargetPool, opts.Model),
+			Pool:               state.ResolveTargetPool(opts.TargetPool, targetModel),
 		}, false, nil
 	}
 
@@ -340,18 +367,61 @@ func pickExplicitLaunchCandidate(
 	if eff == domain.HealthDisabled || eff == domain.HealthNeedsReauth || eff == domain.HealthNeedsVerification {
 		return domain.Account{}, domain.SwitchDecision{}, false, fmt.Errorf("account %q is %s: %s", acc.Key, eff, acc.Health.Reason)
 	}
+	pickedModel := targetModel
+	var pickedPool domain.QuotaPool
+	if pickedModel == "" && len(chain) > 0 {
+		pickedModel = chain[0]
+		for _, m := range chain {
+			p := acc.ResolveTargetPool("", m)
+			if sc, found := findRankedAccount(sel, state, explicitKey, p, m, excluded, now); found && sc.Eligible {
+				pickedModel = m
+				pickedPool = p
+				break
+			}
+		}
+		if pickedPool == "" {
+			pickedPool = acc.ResolveTargetPool("", pickedModel)
+		}
+	}
 	return acc, domain.SwitchDecision{
 		Outcome: outcome,
 		FromKey: state.ActiveKey,
 		ToKey:   acc.Key,
+		ToModel: pickedModel,
+		Pool:    pickedPool,
 		Reason:  "explicit account selected",
 	}, false, nil
+}
+
+func findRankedAccount(
+	sel selector.Selector,
+	state domain.StoreState,
+	targetKey domain.AccountKey,
+	pool domain.QuotaPool,
+	model string,
+	excluded map[domain.AccountKey]bool,
+	now time.Time,
+) (selector.CandidateScore, bool) {
+	ranked := sel.Rank(state, selector.EvalRequest{
+		CurrentKey:  state.ActiveKey,
+		TargetPool:  pool,
+		TargetModel: model,
+		ExcludeKeys: excluded,
+		Now:         now,
+	})
+	for _, c := range ranked {
+		if c.Key == targetKey {
+			return c, true
+		}
+	}
+	return selector.CandidateScore{}, false
 }
 
 func stageLaunchProfile(
 	launchCtx context.Context,
 	paths platform.Paths,
 	chosen domain.Account,
+	chosenModel string,
 	encodedToken []byte,
 	opts PrepareOptions,
 	refreshedQuotas bool,
@@ -376,7 +446,37 @@ func stageLaunchProfile(
 		childEnv = buildDefaultEnv(paths, chosen.Key)
 	}
 	childEnv = withLauncherRefreshEnv(childEnv, opts.NoRefresh, refreshedQuotas, now)
+	childEnv = withLauncherModelEnv(childEnv, chosenModel, opts.ModelChain, opts.FallbackOrder)
 	return stagedPath, homeOverride, childEnv, nil
+}
+
+func withLauncherModelEnv(env []string, chosenModel string, modelChain []string, fallbackOrder domain.FallbackOrder) []string {
+	filtered := make([]string, 0, len(env)+3)
+	for _, kv := range env {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		norm := envKeyNorm(k)
+		if norm == envKeyNorm("MULTI_ANTI_MODEL") ||
+			norm == envKeyNorm("MULTI_ANTI_MODEL_CHAIN") ||
+			norm == envKeyNorm("MULTI_ANTI_FALLBACK_ORDER") {
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	chain := domain.NormalizeModelChain(modelChain)
+	if len(chain) == 0 {
+		return append(filtered, "MULTI_ANTI_MODEL_CHAIN=none")
+	}
+	filtered = append(filtered, "MULTI_ANTI_MODEL_CHAIN="+strings.Join(chain, ","))
+	if m := strings.TrimSpace(chosenModel); m != "" {
+		filtered = append(filtered, "MULTI_ANTI_MODEL="+m)
+	}
+	if fallbackOrder != "" {
+		filtered = append(filtered, "MULTI_ANTI_FALLBACK_ORDER="+string(fallbackOrder))
+	}
+	return filtered
 }
 
 // SyncBackStagedToken persists OAuth token updates written by agy back to the store

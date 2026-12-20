@@ -645,3 +645,71 @@ func TestConsolidatedDomainHelpers(t *testing.T) {
 		t.Fatalf("FindAccount by case-insensitive email failed: ok=%v acc=%+v", ok, acc)
 	}
 }
+
+func TestHeliumAndPoolCooldowns(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 20, 16, 30, 0, 0, time.UTC)
+
+	for _, model := range []string{"gemini-helium-xhigh", "helium", "gemini-pro-orchestrator-neon"} {
+		if got := ClassifyPool(model); got != PoolGemini {
+			t.Fatalf("ClassifyPool(%q) = %q, want %q", model, got, PoolGemini)
+		}
+	}
+
+	gemUntil := now.Add(30 * time.Minute)
+	p3Until := now.Add(90 * time.Minute)
+	acc := Account{
+		Key: "alice@example.com",
+		Health: AccountHealth{
+			Status:        HealthCooldown,
+			CooldownUntil: &gemUntil,
+			UpdatedAt:     now,
+		},
+		PoolCooldowns: map[QuotaPool]PoolCooldown{
+			PoolGemini: {Reason: "gemini 429", Until: &gemUntil, UpdatedAt: now},
+		},
+	}
+
+	if st, until := acc.EffectiveHealthForPool(PoolGemini, now); st != HealthCooldown || until == nil || !until.Equal(gemUntil) {
+		t.Fatalf("EffectiveHealthForPool(gemini) = (%q, %v), want (cooldown, %v)", st, until, gemUntil)
+	}
+	if st, until := acc.EffectiveHealthForPool(Pool3P, now); st != HealthReady || until != nil {
+		t.Fatalf("EffectiveHealthForPool(3p) = (%q, %v), want (ready, nil)", st, until)
+	}
+	if st, until := acc.EffectiveHealthForPool("", now); st != HealthCooldown || until == nil || !until.Equal(gemUntil) {
+		t.Fatalf("EffectiveHealthForPool(all) = (%q, %v), want (cooldown, %v)", st, until, gemUntil)
+	}
+
+	for _, blocker := range []HealthStatus{HealthDisabled, HealthNeedsReauth, HealthNeedsVerification} {
+		blocked := acc
+		blocked.Health = AccountHealth{Status: blocker, UpdatedAt: now}
+		if st, _ := blocked.EffectiveHealthForPool(Pool3P, now); st != blocker {
+			t.Fatalf("account-wide %q did not block 3p, got %q", blocker, st)
+		}
+	}
+
+	legacy := Account{
+		Key:    "legacy@example.com",
+		Health: AccountHealth{Status: HealthCooldown, CooldownUntil: &gemUntil, UpdatedAt: now},
+	}
+	if st, _ := legacy.EffectiveHealthForPool(Pool3P, now); st != HealthCooldown {
+		t.Fatalf("legacy cooldown without PoolCooldowns should block 3p, got %q", st)
+	}
+
+	acc.PoolCooldowns[Pool3P] = PoolCooldown{Reason: "3p 429", Until: &p3Until, UpdatedAt: now}
+	if !acc.PruneExpiredPoolCooldowns(now.Add(45 * time.Minute)) {
+		t.Fatalf("expected gemini pool cooldown to be pruned")
+	}
+	if _, ok := acc.PoolCooldowns[PoolGemini]; ok {
+		t.Fatalf("gemini cooldown should be removed after expiry")
+	}
+	if acc.Health.CooldownUntil == nil || !acc.Health.CooldownUntil.Equal(p3Until) {
+		t.Fatalf("Health.CooldownUntil = %v, want %v", acc.Health.CooldownUntil, p3Until)
+	}
+	if !acc.PruneExpiredPoolCooldowns(now.Add(2 * time.Hour)) {
+		t.Fatalf("expected 3p pool cooldown to be pruned")
+	}
+	if acc.PoolCooldowns != nil || acc.Health.Status != HealthReady {
+		t.Fatalf("expected all cooldowns cleared and HealthReady, got pcs=%+v health=%+v", acc.PoolCooldowns, acc.Health)
+	}
+}

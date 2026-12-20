@@ -1857,3 +1857,420 @@ func main() {
 		}
 	})
 }
+
+func TestResolveConsumedSwitchSignalAdoptsShutdownUpgrade(t *testing.T) {
+	_, paths, _ := setupLauncherEnv(t)
+	now := time.Date(2026, 12, 20, 16, 0, 5, 0, time.UTC)
+	runID := "run-upgrade"
+	subID := "sub-conv-1111"
+	rootID := "root-conv-2222"
+
+	liveSig := domain.HookSwitchSignal{
+		ConversationID: subID,
+		FromKey:        "alice@example.com",
+		ToKey:          "bob@example.com",
+		Trigger:        domain.SwitchTriggerQuota,
+		Reason:         "initial subagent signal",
+		At:             now,
+	}
+	upgradedSig := domain.HookSwitchSignal{
+		ConversationID: rootID,
+		FromKey:        "alice@example.com",
+		ToKey:          "bob@example.com",
+		Trigger:        domain.SwitchTriggerQuota,
+		Reason:         "upgraded root signal",
+		At:             now.Add(100 * time.Millisecond),
+	}
+
+	if err := platform.EnsurePrivateDir(paths.SignalsDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hook.SignalPath(paths, subID), []byte(`{"conversation_id":"`+subID+`","to_key":"bob@example.com"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MULTI_ANTI_RUN_ID", runID)
+	if err := hook.WriteSwitchSignal(paths, upgradedSig); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok := resolveConsumedSwitchSignal(paths, runID, "alice@example.com", "", liveSig, true)
+	if !ok {
+		t.Fatalf("resolveConsumedSwitchSignal() ok = false, want true")
+	}
+	if got.ConversationID != rootID || got.ToKey != "bob@example.com" {
+		t.Fatalf("resolveConsumedSwitchSignal() = %+v, want ConversationID=%q ToKey=bob@example.com", got, rootID)
+	}
+	for _, p := range []string{
+		hook.RunSignalPath(paths, runID),
+		hook.LatestSignalPath(paths),
+		hook.SignalPath(paths, rootID),
+		hook.SignalPath(paths, subID),
+	} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected signal file %s to be removed, err=%v", p, err)
+		}
+	}
+}
+
+func TestRunInteractiveClearsStaleExcludedAfterSustainedSession(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 20, 16, 0, 0, 0, time.UTC)
+
+	bin := buildFakeAgyBinary(t, `package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func main() {
+	acct := os.Getenv("MULTI_ANTI_ACCOUNT")
+	clockFile := os.Getenv("FAKE_CLOCK_FILE")
+	stepCountFile := os.Getenv("FAKE_STEP_FILE")
+	stepDurSec, _ := strconv.Atoi(os.Getenv("FAKE_STEP_SEC"))
+	baseUnix, _ := strconv.ParseInt(os.Getenv("FAKE_BASE_UNIX"), 10, 64)
+	baseTime := time.Unix(baseUnix, 0).UTC()
+
+	rawStep, _ := os.ReadFile(stepCountFile)
+	step, _ := strconv.Atoi(strings.TrimSpace(string(rawStep)))
+	step++
+	_ = os.WriteFile(stepCountFile, []byte(strconv.Itoa(step)), 0o600)
+
+	if step >= 3 {
+		fmt.Fprintln(os.Stdout, "final success on "+acct)
+		return
+	}
+
+	elapsedSec := step * stepDurSec
+	_ = os.WriteFile(clockFile, []byte(strconv.Itoa(elapsedSec)), 0o600)
+
+	other := "bob@example.com"
+	if acct == "bob@example.com" {
+		other = "alice@example.com"
+	}
+
+	dataDir := os.Getenv("MULTI_ANTI_HOME")
+	statePath := filepath.Join(dataDir, "state.json")
+	rawState, err := os.ReadFile(statePath)
+	if err != nil {
+		os.Exit(10)
+	}
+	var st map[string]any
+	if err := json.Unmarshal(rawState, &st); err != nil {
+		os.Exit(11)
+	}
+	accounts := st["accounts"].(map[string]any)
+	curAcc := accounts[acct].(map[string]any)
+	until := baseTime.Add(time.Duration(elapsedSec+30) * time.Second)
+	curAcc["health"] = map[string]any{
+		"status":         "cooldown",
+		"reason":         "quota exhausted",
+		"cooldown_until": until.Format(time.RFC3339),
+		"updated_at":     baseTime.Add(time.Duration(elapsedSec) * time.Second).Format(time.RFC3339),
+	}
+	accounts[acct] = curAcc
+	st["active_key"] = other
+	updated, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		os.Exit(12)
+	}
+	if err := os.WriteFile(statePath, updated, 0o600); err != nil {
+		os.Exit(13)
+	}
+
+	sigDir := filepath.Join(dataDir, "signals")
+	_ = os.MkdirAll(sigDir, 0o700)
+	sig, _ := json.Marshal(map[string]any{
+		"conversation_id": "conv-sustained",
+		"from_key":        acct,
+		"to_key":          other,
+		"trigger":         "quota",
+		"reason":          "quota exhausted",
+		"at":              baseTime.Add(time.Duration(elapsedSec) * time.Second).Format(time.RFC3339),
+	})
+	_ = os.WriteFile(filepath.Join(sigDir, "run-"+os.Getenv("MULTI_ANTI_RUN_ID")+".json"), sig, 0o600)
+	_ = os.WriteFile(filepath.Join(sigDir, "latest.json"), sig, 0o600)
+	os.Exit(1)
+}
+`)
+
+	runCase := func(t *testing.T, stepSec int) (RunResult, error) {
+		t.Helper()
+		_, _, st := setupLauncherEnv(t)
+		alice := makeLauncherAccount("alice@example.com", 0.90, "tok-alice", "ref-alice", base.Add(24*time.Hour))
+		bob := makeLauncherAccount("bob@example.com", 0.70, "tok-bob", "ref-bob", base.Add(24*time.Hour))
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = alice.Key
+			s.Accounts[alice.Key] = alice
+			s.Accounts[bob.Key] = bob
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		tmp := t.TempDir()
+		clockFile := filepath.Join(tmp, "clock.txt")
+		stepFile := filepath.Join(tmp, "step.txt")
+		nowFn := func() time.Time {
+			raw, err := os.ReadFile(clockFile)
+			if err != nil {
+				return base
+			}
+			var sec int
+			_, _ = fmt.Sscanf(strings.TrimSpace(string(raw)), "%d", &sec)
+			return base.Add(time.Duration(sec) * time.Second)
+		}
+
+		var stdout, stderr bytes.Buffer
+		return Run(ctx, st, nil, nil, nil, RunOptions{
+			Binary:             bin,
+			NoRefresh:          true,
+			AutoRelaunch:       true,
+			MaxSwitches:        3,
+			SignalPollInterval: 10 * time.Millisecond,
+			SignalGraceDelay:   10 * time.Millisecond,
+			Stdin:              strings.NewReader(""),
+			Stdout:             &stdout,
+			Stderr:             &stderr,
+			ExtraEnv: []string{
+				"FAKE_CLOCK_FILE=" + clockFile,
+				"FAKE_STEP_FILE=" + stepFile,
+				fmt.Sprintf("FAKE_STEP_SEC=%d", stepSec),
+				fmt.Sprintf("FAKE_BASE_UNIX=%d", base.Unix()),
+			},
+			Now: nowFn,
+		})
+	}
+
+	t.Run("clears excluded after sustained 2m sessions", func(t *testing.T) {
+		res, err := runCase(t, 120)
+		if err != nil {
+			t.Fatalf("Run() error = %v, want success after alice cooldown expired", err)
+		}
+		if res.ExitCode != 0 || res.LastAccount != "alice@example.com" || len(res.Switches) != 2 {
+			t.Fatalf("unexpected RunResult: %+v", res)
+		}
+	})
+
+	t.Run("keeps excluded across rapid sub-minute failures", func(t *testing.T) {
+		_, err := runCase(t, 20)
+		if !errors.Is(err, ErrNoReadyAccounts) {
+			t.Fatalf("Run() error = %v, want ErrNoReadyAccounts", err)
+		}
+	})
+}
+
+func TestRunModelChainEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 16, 30, 0, 0, time.UTC)
+	orch := "gemini-pro-orchestrator-neon"
+	claude := "claude-opus-5-5-high"
+	chain := []string{orch, claude}
+
+	bin := buildFakeAgyBinary(t, `package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+func main() {
+	acct := os.Getenv("MULTI_ANTI_ACCOUNT")
+	model := os.Getenv("MULTI_ANTI_MODEL")
+	chainEnv := os.Getenv("MULTI_ANTI_MODEL_CHAIN")
+	if logFile := os.Getenv("FAKE_AGY_LOG"); logFile != "" {
+		f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			os.Exit(9)
+		}
+		_, _ = fmt.Fprintf(f, "%s|%s|%s|%s\n", acct, model, chainEnv, strings.Join(os.Args[1:], " "))
+		_ = f.Close()
+	}
+
+	switch os.Getenv("FAKE_CHAIN_MODE") {
+	case "interactive_full":
+		writeSig := func(toKey, toModel, pool string) {
+			sigDir := filepath.Join(os.Getenv("MULTI_ANTI_HOME"), "signals")
+			_ = os.MkdirAll(sigDir, 0o700)
+			sig, _ := json.Marshal(map[string]any{
+				"conversation_id": "conv-root-99",
+				"from_key":        acct,
+				"to_key":          toKey,
+				"from_model":      model,
+				"to_model":        toModel,
+				"pool":            pool,
+				"trigger":         "quota",
+				"reason":          "quota exhausted",
+				"at":              time.Now().UTC().Format(time.RFC3339),
+			})
+			_ = os.WriteFile(filepath.Join(sigDir, "run-"+os.Getenv("MULTI_ANTI_RUN_ID")+".json"), sig, 0o600)
+			_ = os.WriteFile(filepath.Join(sigDir, "latest.json"), sig, 0o600)
+		}
+		switch acct + "|" + model {
+		case "acc1@example.com|gemini-pro-orchestrator-neon":
+			writeSig("acc1@example.com", "claude-opus-5-5-high", "3p")
+			os.Exit(1)
+		case "acc1@example.com|claude-opus-5-5-high":
+			writeSig("acc2@example.com", "gemini-pro-orchestrator-neon", "gemini")
+			os.Exit(1)
+		case "acc2@example.com|gemini-pro-orchestrator-neon":
+			writeSig("acc2@example.com", "claude-opus-5-5-high", "3p")
+			os.Exit(1)
+		default:
+			fmt.Fprintln(os.Stdout, "completed on "+acct+" "+model)
+		}
+	case "headless_chain":
+		switch acct + "|" + model {
+		case "acc1@example.com|gemini-pro-orchestrator-neon", "acc1@example.com|claude-opus-5-5-high":
+			fmt.Fprintln(os.Stderr, "429 RESOURCE_EXHAUSTED: retryDelay: \"120s\"")
+			os.Exit(1)
+		default:
+			fmt.Fprintln(os.Stdout, "headless ok on "+acct+" "+model)
+		}
+	case "pinned":
+		fmt.Fprintln(os.Stdout, "pinned chain="+chainEnv)
+	}
+}
+`)
+
+	mkDual := func(email, tok string, gem, p3 float64) domain.Account {
+		acc := makeLauncherAccount(email, gem, tok, "ref-"+email, now.Add(time.Hour))
+		acc.Quota.Buckets = append(acc.Quota.Buckets, domain.QuotaBucket{
+			GroupID: "3p-5h", Pool: domain.Pool3P, Window: domain.Window5h, RemainingFraction: p3,
+		})
+		return acc
+	}
+
+	t.Run("interactive model_then_account cycles all 4 slots", func(t *testing.T) {
+		_, _, st := setupLauncherEnv(t)
+		a1 := mkDual("acc1@example.com", "t1", 0.90, 1.00)
+		a2 := mkDual("acc2@example.com", "t2", 0.80, 1.00)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.Policy.ModelChain = chain
+			s.Policy.FallbackOrder = domain.FallbackModelThenAccount
+			s.Accounts[a1.Key] = a1
+			s.Accounts[a2.Key] = a2
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		logPath := filepath.Join(t.TempDir(), "chain.log")
+		var stdout, stderr bytes.Buffer
+		res, err := Run(ctx, st, nil, nil, nil, RunOptions{
+			Binary:             bin,
+			NoRefresh:          true,
+			AutoRelaunch:       true,
+			MaxSwitches:        4,
+			SignalPollInterval: 10 * time.Millisecond,
+			SignalGraceDelay:   10 * time.Millisecond,
+			Stdin:              strings.NewReader(""),
+			Stdout:             &stdout,
+			Stderr:             &stderr,
+			ExtraEnv:           []string{"FAKE_CHAIN_MODE=interactive_full", "FAKE_AGY_LOG=" + logPath},
+			Now:                func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if res.ExitCode != 0 || res.LastAccount != a2.Key || len(res.Switches) != 3 {
+			t.Fatalf("unexpected RunResult: %+v", res)
+		}
+		lines := strings.Split(strings.TrimSpace(string(mustReadFile(t, logPath))), "\n")
+		wantLines := []string{
+			"acc1@example.com|gemini-pro-orchestrator-neon|gemini-pro-orchestrator-neon,claude-opus-5-5-high|--model gemini-pro-orchestrator-neon",
+			"acc1@example.com|claude-opus-5-5-high|gemini-pro-orchestrator-neon,claude-opus-5-5-high|--model claude-opus-5-5-high --conversation conv-root-99 -i continue",
+			"acc2@example.com|gemini-pro-orchestrator-neon|gemini-pro-orchestrator-neon,claude-opus-5-5-high|--model gemini-pro-orchestrator-neon --conversation conv-root-99 -i continue",
+			"acc2@example.com|claude-opus-5-5-high|gemini-pro-orchestrator-neon,claude-opus-5-5-high|--model claude-opus-5-5-high --conversation conv-root-99 -i continue",
+		}
+		if len(lines) != len(wantLines) {
+			t.Fatalf("got %d lines: %v", len(lines), lines)
+		}
+		for i := range wantLines {
+			if lines[i] != wantLines[i] {
+				t.Fatalf("line %d:\n got: %s\nwant: %s", i, lines[i], wantLines[i])
+			}
+		}
+	})
+
+	t.Run("headless -p model_then_account cycles acc1 orch -> acc1 claude -> acc2 orch", func(t *testing.T) {
+		_, _, st := setupLauncherEnv(t)
+		a1 := mkDual("acc1@example.com", "t1", 0.90, 1.00)
+		a2 := mkDual("acc2@example.com", "t2", 0.80, 1.00)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.Policy.ModelChain = chain
+			s.Policy.FallbackOrder = domain.FallbackModelThenAccount
+			s.Accounts[a1.Key] = a1
+			s.Accounts[a2.Key] = a2
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		logPath := filepath.Join(t.TempDir(), "headless.log")
+		var stdout, stderr bytes.Buffer
+		res, err := Run(ctx, st, nil, nil, nil, RunOptions{
+			Binary:      bin,
+			Args:        []string{"-p", "hi"},
+			NoRefresh:   true,
+			MaxSwitches: 4,
+			Stdout:      &stdout,
+			Stderr:      &stderr,
+			ExtraEnv:    []string{"FAKE_CHAIN_MODE=headless_chain", "FAKE_AGY_LOG=" + logPath},
+			Now:         func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if res.ExitCode != 0 || res.LastAccount != a2.Key || len(res.Switches) != 2 {
+			t.Fatalf("unexpected RunResult: %+v", res)
+		}
+		lines := strings.Split(strings.TrimSpace(string(mustReadFile(t, logPath))), "\n")
+		if len(lines) != 3 ||
+			!strings.HasPrefix(lines[0], "acc1@example.com|gemini-pro-orchestrator-neon|") ||
+			!strings.HasPrefix(lines[1], "acc1@example.com|claude-opus-5-5-high|") ||
+			!strings.HasPrefix(lines[2], "acc2@example.com|gemini-pro-orchestrator-neon|") {
+			t.Fatalf("unexpected headless chain invocations: %v", lines)
+		}
+	})
+
+	t.Run("explicit pinned --model ignores Policy.ModelChain and passes MULTI_ANTI_MODEL_CHAIN=none", func(t *testing.T) {
+		_, _, st := setupLauncherEnv(t)
+		a1 := mkDual("acc1@example.com", "t1", 0.90, 1.00)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.Policy.ModelChain = chain
+			s.Policy.FallbackOrder = domain.FallbackModelThenAccount
+			s.Accounts[a1.Key] = a1
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		res, err := Run(ctx, st, nil, nil, nil, RunOptions{
+			Binary:    bin,
+			Args:      []string{"-p", "hi", "--model", "gemini-helium-high"},
+			Model:     "gemini-helium-high",
+			NoRefresh: true,
+			Stdout:    &stdout,
+			Stderr:    &stderr,
+			ExtraEnv:  []string{"FAKE_CHAIN_MODE=pinned"},
+			Now:       func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if res.ExitCode != 0 || !strings.Contains(stdout.String(), "pinned chain=none") {
+			t.Fatalf("stdout = %q, want pinned chain=none", stdout.String())
+		}
+	})
+}

@@ -127,6 +127,18 @@ func ClearRunSwitchSignal(paths platform.Paths, runID string) error {
 	return nil
 }
 
+// IsEffectiveSwitchSignal reports whether sig switches either account or model relative to fromKey/fromModel.
+func IsEffectiveSwitchSignal(sig domain.HookSwitchSignal, fromKey domain.AccountKey, fromModel string) bool {
+	if sig.ToKey == "" {
+		return false
+	}
+	if sig.ToKey != fromKey {
+		return true
+	}
+	toModel := strings.TrimSpace(sig.ToModel)
+	return toModel != "" && !strings.EqualFold(toModel, strings.TrimSpace(fromModel))
+}
+
 // ClearSwitchSignals removes all pending signal JSON files from SignalsDir.
 func ClearSwitchSignals(paths platform.Paths) error {
 	entries, err := os.ReadDir(paths.SignalsDir())

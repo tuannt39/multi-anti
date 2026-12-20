@@ -3536,3 +3536,351 @@ func TestNeedsVerificationSwitchEnableDoctorAndAccounts(t *testing.T) {
 		t.Fatalf("alice health after enable = %+v, want HealthReady", after.Accounts[alice.Key].Health)
 	}
 }
+
+func TestPolicyModelChainAndRunMaxSwitches(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 16, 30, 0, 0, time.UTC)
+	_, st := setupCLIEnv(t)
+
+	var stdout, stderr bytes.Buffer
+	cfg := Config{
+		Store:   st,
+		OAuth:   &stubOAuth{},
+		Fetcher: &stubFetcher{},
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+		Now:     func() time.Time { return now },
+	}
+
+	if code := Run(ctx, []string{"policy", "--model-chain", "gemini-pro-orchestrator-neon, claude-opus-5-5-high, gemini-pro-orchestrator-neon", "--fallback-order", "model_then_account", "--json"}, cfg); code != 0 {
+		t.Fatalf("policy set failed code=%d stderr=%s", code, stderr.String())
+	}
+	var pv PolicyView
+	if err := json.Unmarshal(stdout.Bytes(), &pv); err != nil {
+		t.Fatalf("unmarshal policy JSON: %v\n%s", err, stdout.String())
+	}
+	if len(pv.ModelChain) != 2 || pv.ModelChain[0] != "gemini-pro-orchestrator-neon" || pv.ModelChain[1] != "claude-opus-5-5-high" || pv.FallbackOrder != domain.FallbackModelThenAccount {
+		t.Fatalf("unexpected PolicyView: %+v", pv)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"policy", "--fallback-order", "bogus"}, cfg); code != 2 {
+		t.Fatalf("expected exit 2 on invalid fallback-order, got %d stderr=%s", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"policy", "--model-chain", "none", "--json"}, cfg); code != 0 {
+		t.Fatalf("policy clear failed code=%d stderr=%s", code, stderr.String())
+	}
+	var pvCleared PolicyView
+	if err := json.Unmarshal(stdout.Bytes(), &pvCleared); err != nil {
+		t.Fatal(err)
+	}
+	if len(pvCleared.ModelChain) != 0 {
+		t.Fatalf("expected empty model_chain after 'none', got %+v", pvCleared.ModelChain)
+	}
+
+	until := now.Add(time.Hour)
+	alice := makeAccount("alice@example.com", 0.5, 1.0, "at-a", "rt-a", now.Add(time.Hour))
+	alice.Health = domain.AccountHealth{Status: domain.HealthCooldown, CooldownUntil: &until, UpdatedAt: now}
+	alice.PoolCooldowns = map[domain.QuotaPool]domain.PoolCooldown{
+		domain.PoolGemini: {Reason: "429", Until: &until, UpdatedAt: now},
+	}
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.Accounts[alice.Key] = alice
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"enable", "alice@example.com"}, cfg); code != 0 {
+		t.Fatalf("enable failed code=%d stderr=%s", code, stderr.String())
+	}
+	after, _ := st.Load(ctx)
+	if len(after.Accounts[alice.Key].PoolCooldowns) != 0 || after.Accounts[alice.Key].Health.Status != domain.HealthReady {
+		t.Fatalf("expected enable to clear PoolCooldowns, got %+v", after.Accounts[alice.Key])
+	}
+
+	fakeSrc := `package main
+import (
+	"fmt"
+	"os"
+)
+func main() {
+	acct := os.Getenv("MULTI_ANTI_ACCOUNT")
+	model := os.Getenv("MULTI_ANTI_MODEL")
+	if acct == "c@example.com" && model == "claude-opus-5-5-high" {
+		fmt.Fprintln(os.Stdout, "slot6-ok")
+		return
+	}
+	fmt.Fprintln(os.Stderr, "429 RESOURCE_EXHAUSTED: retryDelay: \"120s\"")
+	os.Exit(1)
+}
+`
+	fakeDir := t.TempDir()
+	fakeSrcPath := filepath.Join(fakeDir, "main.go")
+	fakeBinPath := filepath.Join(fakeDir, "fake-chain-agy")
+	if runtime.GOOS == "windows" {
+		fakeBinPath += ".exe"
+	}
+	if err := os.WriteFile(fakeSrcPath, []byte(fakeSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("go", "build", "-o", fakeBinPath, fakeSrcPath).CombinedOutput(); err != nil {
+		t.Fatalf("build fake chain agy: %v\n%s", err, out)
+	}
+
+	_, stRun := setupCLIEnv(t)
+	mkDual := func(email, tok string, gem float64) domain.Account {
+		acc := makeAccount(email, gem, 1.0, tok, "rt-"+email, now.Add(time.Hour))
+		return acc
+	}
+	a := mkDual("a@example.com", "at-a", 0.9)
+	b := mkDual("b@example.com", "at-b", 0.8)
+	c := mkDual("c@example.com", "at-c", 0.7)
+	if _, err := stRun.Update(ctx, func(s *domain.StoreState) error {
+		s.Policy.ModelChain = []string{"gemini-pro-orchestrator-neon", "claude-opus-5-5-high"}
+		s.Policy.FallbackOrder = domain.FallbackModelThenAccount
+		s.Accounts[a.Key] = a
+		s.Accounts[b.Key] = b
+		s.Accounts[c.Key] = c
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	runCfg := cfg
+	runCfg.Store = stRun
+	if code := Run(ctx, []string{"run", "--no-refresh", "--agy-bin", fakeBinPath, "--", "-p", "go"}, runCfg); code != 0 || !strings.Contains(stdout.String(), "slot6-ok") {
+		t.Fatalf("expected run to complete all 5 switches into slot 6 without --max-switches, code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	parsedNone, err := parseRunArgs([]string{"--model-chain", "none"})
+	if err != nil || !parsedNone.disableModelChain {
+		t.Fatalf("expected disableModelChain=true for 'none', got %+v err=%v", parsedNone, err)
+	}
+	if _, err := parseRunArgs([]string{"--model-chain", "gemini-pro-orchestrator-neon,claude-opus-5-5-high", "--model", "claude-opus-5-5-high"}); err == nil {
+		t.Fatalf("expected error combining --model-chain with --model")
+	}
+	if _, err := parseRunArgs([]string{"--model-chain", "gemini-pro-orchestrator-neon,claude-opus-5-5-high", "--pool", "3p"}); err == nil {
+		t.Fatalf("expected error combining --model-chain with --pool")
+	}
+}
+
+func TestPoolCooldownsAndModelChainCLICommands(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 17, 0, 0, 0, time.UTC)
+	orch := "gemini-pro-orchestrator-neon"
+	claude := "claude-opus-5-5-high"
+
+	_, st := setupCLIEnv(t)
+	until := now.Add(41 * time.Minute)
+
+	alice := makeAccount("alice@example.com", 0.0, 1.0, "at-a", "rt-a", now.Add(time.Hour))
+	alice.Health = domain.AccountHealth{Status: domain.HealthCooldown, CooldownUntil: &until, UpdatedAt: now}
+	alice.PoolCooldowns = map[domain.QuotaPool]domain.PoolCooldown{
+		domain.PoolGemini: {Reason: "429", Until: &until, UpdatedAt: now},
+	}
+	bob := makeAccount("bob@example.com", 0.0, 1.0, "at-b", "rt-b", now.Add(time.Hour))
+	carol := makeAccount("carol@example.com", 0.75, 1.0, "at-c", "rt-c", now.Add(time.Hour))
+	legacy := makeAccount("legacy@example.com", 0.0, 1.0, "at-l", "rt-l", now.Add(time.Hour))
+	legacy.Health = domain.AccountHealth{Status: domain.HealthCooldown, CooldownUntil: &until, UpdatedAt: now}
+
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = bob.Key
+		s.Policy.ModelChain = []string{orch, claude}
+		s.Policy.FallbackOrder = domain.FallbackModelThenAccount
+		s.Accounts[alice.Key] = alice
+		s.Accounts[bob.Key] = bob
+		s.Accounts[carol.Key] = carol
+		s.Accounts[legacy.Key] = legacy
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	cfg := Config{
+		Store:   st,
+		OAuth:   &stubOAuth{},
+		Fetcher: &stubFetcher{},
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+		Now:     func() time.Time { return now },
+	}
+
+	if code := Run(ctx, []string{"accounts"}, cfg); code != 0 {
+		t.Fatalf("accounts failed code=%d stderr=%s", code, stderr.String())
+	}
+	accOut := stdout.String()
+	if !strings.Contains(accOut, "gemini cd (41m)") || !strings.Contains(accOut, "cooldown (41m)") {
+		t.Fatalf("accounts output missing expected pool/legacy cooldown labels:\n%s", accOut)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"accounts", "--json"}, cfg); code != 0 {
+		t.Fatalf("accounts --json failed code=%d stderr=%s", code, stderr.String())
+	}
+	var accJSON AccountsListView
+	if err := json.Unmarshal(stdout.Bytes(), &accJSON); err != nil {
+		t.Fatal(err)
+	}
+	foundAlicePC := false
+	for _, a := range accJSON.Accounts {
+		if a.Key == alice.Key {
+			if pc, ok := a.Health.PoolCooldowns[domain.PoolGemini]; ok && pc.Remaining == "41m" {
+				foundAlicePC = true
+			}
+		}
+	}
+	if !foundAlicePC {
+		t.Fatalf("accounts --json missing alice pool_cooldowns.gemini: %+v", accJSON.Accounts)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"quota", "--cached"}, cfg); code != 0 {
+		t.Fatalf("quota --cached failed code=%d stderr=%s", code, stderr.String())
+	}
+	qOut := stdout.String()
+	for _, want := range []string{"gemini cd (41m)", "[gemini cd: 41m", "cooldown (41m)", "gemini", "claude/gpt"} {
+		if !strings.Contains(qOut, want) {
+			t.Fatalf("quota output missing %q:\n%s", want, qOut)
+		}
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"quota", "--cached", "--json"}, cfg); code != 0 {
+		t.Fatalf("quota --cached --json failed code=%d stderr=%s", code, stderr.String())
+	}
+	var qJSON QuotaReportView
+	if err := json.Unmarshal(stdout.Bytes(), &qJSON); err != nil {
+		t.Fatal(err)
+	}
+	if len(qJSON.Accounts) == 0 || qJSON.Accounts[0].Key != carol.Key {
+		t.Fatalf("expected carol ranked first by ModelChain[0], got %+v", qJSON.Accounts)
+	}
+	if qJSON.Accounts[0].Quota == nil || len(qJSON.Accounts[0].Quota.Buckets) < 2 {
+		t.Fatalf("expected both gemini and 3p buckets kept in quota JSON, got %+v", qJSON.Accounts[0].Quota)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"switch", "alice@example.com"}, cfg); code != 0 {
+		t.Fatalf("switch alice under ModelChain failed code=%d stderr=%s", code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "target_pool=all") {
+		t.Fatalf("switch hint emitted false target_pool=all warning under ModelChain:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"switch", "alice@example.com", "--pool", "gemini"}, cfg); code == 0 {
+		t.Fatalf("expected switch alice --pool gemini to fail without --force")
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"switch", "alice@example.com", "--pool", "3p"}, cfg); code != 0 {
+		t.Fatalf("switch alice --pool 3p failed code=%d stderr=%s", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"switch", "legacy@example.com"}, cfg); code == 0 {
+		t.Fatalf("expected switch legacy cooldown account to fail without --force")
+	}
+
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		c := s.Accounts[carol.Key]
+		c.Quota.Buckets[0].RemainingFraction = 0.0
+		s.Accounts[carol.Key] = c
+		s.ActiveKey = alice.Key
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"next", "--no-refresh", "--json"}, cfg); code != 0 {
+		t.Fatalf("next failed code=%d stderr=%s", code, stderr.String())
+	}
+	var sw SwitchResultView
+	if err := json.Unmarshal(stdout.Bytes(), &sw); err != nil {
+		t.Fatal(err)
+	}
+	if sw.ToKey == alice.Key || sw.ToKey == "" || sw.ToModel != claude {
+		t.Fatalf("expected next to rotate off alice onto another account with %s, got %+v", claude, sw)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"policy", "--pool", "gemini", "--model-chain", orch + "," + claude}, cfg); code != 2 {
+		t.Fatalf("expected exit 2 combining --pool gemini with --model-chain, got %d stderr=%s", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"policy", "--pool", "gemini"}, cfg); code != 0 {
+		t.Fatalf("policy --pool gemini failed code=%d stderr=%s", code, stderr.String())
+	}
+	polAfterPool, _ := st.Load(ctx)
+	if polAfterPool.Policy.TargetPool != domain.PoolGemini || len(polAfterPool.Policy.ModelChain) != 0 {
+		t.Fatalf("expected --pool gemini to clear ModelChain, got %+v", polAfterPool.Policy)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"policy", "--model-chain", orch + "," + claude}, cfg); code != 0 {
+		t.Fatalf("policy --model-chain failed code=%d stderr=%s", code, stderr.String())
+	}
+	polAfterChain, _ := st.Load(ctx)
+	if polAfterChain.Policy.TargetPool != "" || len(polAfterChain.Policy.ModelChain) != 2 {
+		t.Fatalf("expected --model-chain to clear TargetPool, got %+v", polAfterChain.Policy)
+	}
+
+	// Verify legacy state with both TargetPool and ModelChain still treats ModelChain as canonical.
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.Policy.TargetPool = domain.PoolGemini
+		s.Policy.ModelChain = []string{orch, claude}
+		u := s.Accounts[alice.Key]
+		u.Health = domain.AccountHealth{Status: domain.HealthCooldown, CooldownUntil: &until, UpdatedAt: now}
+		u.PoolCooldowns = map[domain.QuotaPool]domain.PoolCooldown{
+			domain.PoolGemini: {Reason: "unbounded 429", Until: nil, UpdatedAt: now},
+		}
+		s.Accounts[alice.Key] = u
+		s.ActiveKey = alice.Key
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"quota", "--cached"}, cfg); code != 0 {
+		t.Fatalf("quota --cached (legacy mixed policy) failed code=%d stderr=%s", code, stderr.String())
+	}
+	mixedQ := stdout.String()
+	if strings.Contains(mixedQ, "gemini cd (41m)") || strings.Contains(mixedQ, "[gemini cd: 41m") {
+		t.Fatalf("unbounded pool cooldown unexpectedly borrowed Health.CooldownUntil:\n%s", mixedQ)
+	}
+	if !strings.Contains(mixedQ, "gemini cd") {
+		t.Fatalf("expected unbounded single-pool cooldown label 'gemini cd':\n%s", mixedQ)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"next", "--no-refresh", "--json"}, cfg); code != 0 {
+		t.Fatalf("next under legacy mixed policy failed code=%d stderr=%s", code, stderr.String())
+	}
+	var swMixed SwitchResultView
+	if err := json.Unmarshal(stdout.Bytes(), &swMixed); err != nil {
+		t.Fatal(err)
+	}
+	if swMixed.ToKey == alice.Key || swMixed.ToModel != claude {
+		t.Fatalf("expected next under legacy mixed policy to honor ModelChain and pick %s, got %+v", claude, swMixed)
+	}
+}

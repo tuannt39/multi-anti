@@ -12,19 +12,22 @@ import (
 )
 
 type runCLIFlags struct {
-	account        string
-	model          string
-	pool           domain.QuotaPool
-	hasPool        bool
-	isolate        bool
-	noRefresh      bool
-	autoRelaunch   bool
-	maxSwitches    int
-	hasMaxSwitches bool
-	agyBin         string
-	showHelp       bool
-	agyArgs        []string
-	barePreArgs    []string
+	account           string
+	model             string
+	pool              domain.QuotaPool
+	hasPool           bool
+	modelChain        []string
+	disableModelChain bool
+	fallbackOrder     domain.FallbackOrder
+	isolate           bool
+	noRefresh         bool
+	autoRelaunch      bool
+	maxSwitches       int
+	hasMaxSwitches    bool
+	agyBin            string
+	showHelp          bool
+	agyArgs           []string
+	barePreArgs       []string
 }
 
 func (a *App) cmdRun(ctx context.Context, args []string) int {
@@ -50,8 +53,15 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 			return a.usageFail(fmt.Sprintf("unexpected argument %q; use 'multi-anti run --account %s' to select an account (or '--' to pass arguments to agy)", first, first))
 		}
 	}
-	if !parsed.hasMaxSwitches && haveState && len(loadedState.Accounts) > parsed.maxSwitches {
-		parsed.maxSwitches = len(loadedState.Accounts)
+	if !parsed.hasMaxSwitches && haveState {
+		activeChain := parsed.modelChain
+		if len(activeChain) == 0 && !parsed.disableModelChain && strings.TrimSpace(parsed.model) == "" && !parsed.hasPool {
+			activeChain = domain.NormalizeModelChain(loadedState.Policy.ModelChain)
+		}
+		wantMax := len(loadedState.Accounts) * max(1, len(activeChain))
+		if wantMax > parsed.maxSwitches {
+			parsed.maxSwitches = wantMax
+		}
 	}
 
 	accountKey := domain.AccountKey(strings.TrimSpace(parsed.account))
@@ -72,19 +82,22 @@ func (a *App) cmdRun(ctx context.Context, args []string) int {
 	}
 
 	res, runErr := launcher.Run(ctx, st, a.oauthForAgy(agyBin), a.fetcher, a.selector, launcher.RunOptions{
-		Binary:       agyBin,
-		Args:         parsed.agyArgs,
-		Account:      accountKey,
-		Model:        parsed.model,
-		TargetPool:   runPool,
-		Isolate:      parsed.isolate,
-		NoRefresh:    parsed.noRefresh,
-		AutoRelaunch: parsed.autoRelaunch,
-		MaxSwitches:  parsed.maxSwitches,
-		Stdin:        a.stdin,
-		Stdout:       a.stdout,
-		Stderr:       a.stderr,
-		Now:          a.now,
+		Binary:            agyBin,
+		Args:              parsed.agyArgs,
+		Account:           accountKey,
+		Model:             parsed.model,
+		TargetPool:        runPool,
+		ModelChain:        parsed.modelChain,
+		DisableModelChain: parsed.disableModelChain,
+		FallbackOrder:     parsed.fallbackOrder,
+		Isolate:           parsed.isolate,
+		NoRefresh:         parsed.noRefresh,
+		AutoRelaunch:      parsed.autoRelaunch,
+		MaxSwitches:       parsed.maxSwitches,
+		Stdin:             a.stdin,
+		Stdout:            a.stdout,
+		Stderr:            a.stderr,
+		Now:               a.now,
 	})
 	if runErr != nil {
 		fmt.Fprintf(a.stderr, "error: %v\n", runErr)
@@ -203,6 +216,30 @@ func parseRunArgs(args []string) (runCLIFlags, error) {
 			}
 			out.pool = p
 			out.hasPool = true
+		case arg == "--model-chain":
+			if i+1 >= len(pre) {
+				return out, errors.New("--model-chain requires a value")
+			}
+			i++
+			out.modelChain, out.disableModelChain = parseModelChainFlag(pre[i])
+		case strings.HasPrefix(arg, "--model-chain="):
+			out.modelChain, out.disableModelChain = parseModelChainFlag(strings.TrimPrefix(arg, "--model-chain="))
+		case arg == "--fallback-order":
+			if i+1 >= len(pre) {
+				return out, errors.New("--fallback-order requires a value")
+			}
+			i++
+			order, err := parseFallbackOrderFlag(pre[i])
+			if err != nil {
+				return out, err
+			}
+			out.fallbackOrder = order
+		case strings.HasPrefix(arg, "--fallback-order="):
+			order, err := parseFallbackOrderFlag(strings.TrimPrefix(arg, "--fallback-order="))
+			if err != nil {
+				return out, err
+			}
+			out.fallbackOrder = order
 		case arg == "--model":
 			if i+1 >= len(pre) {
 				return out, errors.New("--model requires a value")
@@ -228,6 +265,9 @@ func parseRunArgs(args []string) (runCLIFlags, error) {
 	out.agyArgs = append(out.agyArgs, post...)
 	if strings.TrimSpace(out.model) == "" {
 		out.model = peekModelFlag(post)
+	}
+	if !out.disableModelChain && len(out.modelChain) > 0 && (strings.TrimSpace(out.model) != "" || out.hasPool) {
+		return out, errors.New("cannot combine --model-chain with --model or --pool")
 	}
 	return out, nil
 }

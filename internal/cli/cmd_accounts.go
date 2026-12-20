@@ -50,7 +50,7 @@ func (a *App) cmdAccounts(ctx context.Context, args []string) int {
 		keys := sortedAccountKeys(state.Accounts)
 		views := make([]AccountView, 0, len(keys))
 		for _, k := range keys {
-			views = append(views, buildAccountView(state.Accounts[k], state.ActiveKey, state.Policy.TargetPool, true, now, displayLoc))
+			views = append(views, buildAccountView(state.Accounts[k], state.ActiveKey, state.Policy.TargetPool, true, state.Policy.MinRemainingThreshold, now, displayLoc))
 		}
 		out := AccountsListView{
 			ActiveKey: state.ActiveKey,
@@ -127,13 +127,21 @@ func (a *App) cmdQuota(ctx context.Context, args []string) int {
 			return loadErr
 		}
 		evalPool := targetPool
-		if evalPool == "" && !flagVisited(fs, "pool") {
+		useChain := !flagVisited(fs, "pool") && len(state.Policy.ModelChain) > 0
+		if useChain {
+			evalPool = ""
+		} else if evalPool == "" && !flagVisited(fs, "pool") {
 			evalPool = state.Policy.TargetPool
 		}
-		ranked := a.selector.Rank(state, selector.EvalRequest{
+		rankReq := selector.EvalRequest{
 			TargetPool: evalPool,
 			Now:        now,
-		})
+		}
+		if useChain {
+			rankReq.ModelChain = state.Policy.ModelChain
+			rankReq.FallbackOrder = state.Policy.FallbackOrder
+		}
+		ranked := a.selector.Rank(state, rankReq)
 		report := buildQuotaReportView(state, ranked, results, evalPool, *models, liveRefresh, now, displayLoc)
 		if *jsonOut {
 			return writeJSON(a.stdout, report)
@@ -184,6 +192,8 @@ func (a *App) cmdPolicy(ctx context.Context, args []string) int {
 	cooldown := fs.Duration("cooldown", 0, "")
 	refreshSkew := fs.Duration("refresh-skew", 0, "")
 	pool := fs.String("pool", "", "")
+	modelChainFlag := fs.String("model-chain", "", "")
+	fallbackOrderFlag := fs.String("fallback-order", "", "")
 	jsonOut := fs.Bool("json", false, "")
 
 	pos, err := parseInterspersedFlags(fs, args)
@@ -199,6 +209,8 @@ func (a *App) cmdPolicy(ctx context.Context, args []string) int {
 	setCooldown := flagVisited(fs, "cooldown")
 	setRefreshSkew := flagVisited(fs, "refresh-skew")
 	setPool := flagVisited(fs, "pool")
+	setModelChain := flagVisited(fs, "model-chain")
+	setFallbackOrder := flagVisited(fs, "fallback-order")
 
 	if setMode && !domain.SwitchMode(strings.TrimSpace(*mode)).IsValid() {
 		return a.usageFail(fmt.Sprintf("invalid --mode %q (expected highest_remaining, fill_first, round_robin, or priority)", *mode))
@@ -219,6 +231,20 @@ func (a *App) cmdPolicy(ctx context.Context, args []string) int {
 			return a.usageFail(err.Error())
 		}
 	}
+	var parsedModelChain []string
+	if setModelChain {
+		parsedModelChain, _ = parseModelChainFlag(*modelChainFlag)
+	}
+	var parsedFallbackOrder domain.FallbackOrder
+	if setFallbackOrder {
+		parsedFallbackOrder, err = parseFallbackOrderFlag(*fallbackOrderFlag)
+		if err != nil {
+			return a.usageFail(err.Error())
+		}
+	}
+	if setPool && parsedPool != "" && setModelChain && len(parsedModelChain) > 0 {
+		return a.usageFail("cannot combine --model-chain with non-all --pool")
+	}
 
 	st, _, err := a.ensureStore()
 	if err != nil {
@@ -226,7 +252,7 @@ func (a *App) cmdPolicy(ctx context.Context, args []string) int {
 	}
 
 	var state domain.StoreState
-	mutated := setMode || setThreshold || setCooldown || setRefreshSkew || setPool
+	mutated := setMode || setThreshold || setCooldown || setRefreshSkew || setPool || setModelChain || setFallbackOrder
 	if mutated {
 		state, err = st.Update(ctx, func(s *domain.StoreState) error {
 			if setMode {
@@ -243,6 +269,18 @@ func (a *App) cmdPolicy(ctx context.Context, args []string) int {
 			}
 			if setPool {
 				s.Policy.TargetPool = parsedPool
+				if parsedPool != "" && !setModelChain {
+					s.Policy.ModelChain = nil
+				}
+			}
+			if setModelChain {
+				s.Policy.ModelChain = parsedModelChain
+				if len(parsedModelChain) > 0 && !setPool {
+					s.Policy.TargetPool = ""
+				}
+			}
+			if setFallbackOrder {
+				s.Policy.FallbackOrder = parsedFallbackOrder
 			}
 			return nil
 		})
@@ -287,6 +325,7 @@ func (a *App) cmdSetHealth(ctx context.Context, action string, args []string) in
 		targetKey = k
 		acc := s.Accounts[k]
 		if action == "enable" {
+			acc.PoolCooldowns = nil
 			acc.Health = domain.AccountHealth{
 				Status:    domain.HealthReady,
 				UpdatedAt: now,

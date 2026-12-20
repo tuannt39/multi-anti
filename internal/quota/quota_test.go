@@ -2048,3 +2048,50 @@ func TestRefreshAndFetchAllPerAccountLockAndPartialTimeout(t *testing.T) {
 		}
 	})
 }
+
+func TestRefreshAccountTokenClearsPoolCooldownsOnRevoked(t *testing.T) {
+	st := newQuotaTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 17, 0, 0, 0, time.UTC)
+	until := now.Add(time.Hour)
+	key := domain.AccountKey("revoked-pc@example.com")
+
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.Accounts[key] = domain.Account{
+			Key:    key,
+			Email:  string(key),
+			Health: domain.AccountHealth{Status: domain.HealthCooldown, CooldownUntil: &until, UpdatedAt: now},
+			PoolCooldowns: map[domain.QuotaPool]domain.PoolCooldown{
+				domain.PoolGemini: {Reason: "429", Until: &until, UpdatedAt: now},
+			},
+			Creds: domain.AccountCredentials{
+				AccessToken:  "old-at",
+				RefreshToken: "bad-rt",
+				Expiry:       now.Add(-time.Minute),
+			},
+			AddedAt: now.Add(-time.Hour),
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	oauthClient := &stubOAuthClient{
+		refreshFn: func(context.Context, domain.AccountCredentials, time.Duration, time.Time) (domain.AccountCredentials, bool, error) {
+			return domain.AccountCredentials{}, false, fmt.Errorf("%w: invalid_grant", oauth.ErrRefreshRevoked)
+		},
+	}
+
+	_, _, revoked, err := RefreshAccountToken(ctx, st, oauthClient, key, time.Minute, now, RefreshForced)
+	if !revoked || !errors.Is(err, oauth.ErrRefreshRevoked) {
+		t.Fatalf("RefreshAccountToken = (revoked=%v, err=%v), want revoked ErrRefreshRevoked", revoked, err)
+	}
+	after, loadErr := st.Load(ctx)
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	acc := after.Accounts[key]
+	if acc.Health.Status != domain.HealthNeedsReauth || len(acc.PoolCooldowns) != 0 {
+		t.Fatalf("expected HealthNeedsReauth and empty PoolCooldowns, got health=%+v pcs=%+v", acc.Health, acc.PoolCooldowns)
+	}
+}

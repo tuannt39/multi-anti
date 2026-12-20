@@ -63,6 +63,13 @@ type AccountHealth struct {
 	UpdatedAt     time.Time    `json:"updated_at,omitzero"`
 }
 
+// PoolCooldown tracks a quota cooldown scoped to a single QuotaPool.
+type PoolCooldown struct {
+	Reason    string     `json:"reason,omitempty"`
+	Until     *time.Time `json:"until,omitempty"`
+	UpdatedAt time.Time  `json:"updated_at,omitzero"`
+}
+
 // EffectiveStatus resolves the account status at now, promoting expired cooldowns to ready.
 func (h AccountHealth) EffectiveStatus(now time.Time) HealthStatus {
 	if h.Status == HealthCooldown && h.CooldownUntil != nil && !now.Before(*h.CooldownUntil) {
@@ -122,16 +129,120 @@ func (c AccountCredentials) MergePreserving(incoming AccountCredentials) Account
 
 // Account represents a managed Antigravity account and its persisted state.
 type Account struct {
-	Key         AccountKey         `json:"key"`
-	Email       string             `json:"email,omitempty"`
-	AccountID   string             `json:"account_id,omitempty"`
-	DisplayName string             `json:"display_name,omitempty"`
-	Priority    int                `json:"priority,omitempty"`
-	Health      AccountHealth      `json:"health"`
-	Creds       AccountCredentials `json:"creds"`
-	Quota       *QuotaSnapshot     `json:"quota,omitempty"`
-	AddedAt     time.Time          `json:"added_at"`
-	LastUsedAt  *time.Time         `json:"last_used_at,omitempty"`
+	Key           AccountKey                 `json:"key"`
+	Email         string                     `json:"email,omitempty"`
+	AccountID     string                     `json:"account_id,omitempty"`
+	DisplayName   string                     `json:"display_name,omitempty"`
+	Priority      int                        `json:"priority,omitempty"`
+	Health        AccountHealth              `json:"health"`
+	PoolCooldowns map[QuotaPool]PoolCooldown `json:"pool_cooldowns,omitempty"`
+	Creds         AccountCredentials         `json:"creds"`
+	Quota         *QuotaSnapshot             `json:"quota,omitempty"`
+	AddedAt       time.Time                  `json:"added_at"`
+	LastUsedAt    *time.Time                 `json:"last_used_at,omitempty"`
+}
+
+func copyTimeUTC(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	v := t.UTC()
+	return &v
+}
+
+func earliestActivePoolCooldown(pcs map[QuotaPool]PoolCooldown, now time.Time) (active bool, earliest *time.Time) {
+	hasUnbounded := false
+	for _, pc := range pcs {
+		if pc.Until != nil && !now.Before(*pc.Until) {
+			continue
+		}
+		active = true
+		if pc.Until == nil {
+			hasUnbounded = true
+			continue
+		}
+		if earliest == nil || pc.Until.Before(*earliest) {
+			earliest = copyTimeUTC(pc.Until)
+		}
+	}
+	if hasUnbounded {
+		return true, nil
+	}
+	return active, earliest
+}
+
+// EffectiveHealthForPool resolves the account's operational status for pool at now.
+// Account-wide blocks (disabled, needs_reauth, needs_verification) apply to every pool.
+func (a Account) EffectiveHealthForPool(pool QuotaPool, now time.Time) (HealthStatus, *time.Time) {
+	eff := a.Health.EffectiveStatus(now)
+	switch eff {
+	case HealthDisabled, HealthNeedsReauth, HealthNeedsVerification:
+		return eff, nil
+	}
+	if pool != "" && pool != PoolOther && len(a.PoolCooldowns) > 0 {
+		if pc, ok := a.PoolCooldowns[pool]; ok && (pc.Until == nil || now.Before(*pc.Until)) {
+			return HealthCooldown, copyTimeUTC(pc.Until)
+		}
+		return HealthReady, nil
+	}
+	if len(a.PoolCooldowns) > 0 {
+		if active, earliest := earliestActivePoolCooldown(a.PoolCooldowns, now); active {
+			return HealthCooldown, earliest
+		}
+		return HealthReady, nil
+	}
+	if eff == HealthCooldown {
+		return HealthCooldown, copyTimeUTC(a.Health.CooldownUntil)
+	}
+	return eff, nil
+}
+
+// ActivePoolCooldowns returns the subset of PoolCooldowns still active at now, or nil if none.
+func (a Account) ActivePoolCooldowns(now time.Time) map[QuotaPool]PoolCooldown {
+	if len(a.PoolCooldowns) == 0 {
+		return nil
+	}
+	var out map[QuotaPool]PoolCooldown
+	for p, pc := range a.PoolCooldowns {
+		if pc.Until != nil && !now.Before(*pc.Until) {
+			continue
+		}
+		if out == nil {
+			out = make(map[QuotaPool]PoolCooldown, len(a.PoolCooldowns))
+		}
+		pc.Until = copyTimeUTC(pc.Until)
+		out[p] = pc
+	}
+	return out
+}
+
+// PruneExpiredPoolCooldowns removes expired entries from PoolCooldowns and reconciles Health.CooldownUntil.
+func (a *Account) PruneExpiredPoolCooldowns(now time.Time) bool {
+	if len(a.PoolCooldowns) == 0 {
+		return false
+	}
+	changed := false
+	for p, pc := range a.PoolCooldowns {
+		if pc.Until != nil && !now.Before(*pc.Until) {
+			delete(a.PoolCooldowns, p)
+			changed = true
+		}
+	}
+	if len(a.PoolCooldowns) == 0 {
+		a.PoolCooldowns = nil
+		if a.Health.Status == HealthCooldown && a.Health.EffectiveStatus(now) == HealthReady {
+			a.Health = AccountHealth{
+				Status:    HealthReady,
+				UpdatedAt: now,
+			}
+		}
+		return changed
+	}
+	if a.Health.Status == HealthCooldown {
+		_, earliest := earliestActivePoolCooldown(a.PoolCooldowns, now)
+		a.Health.CooldownUntil = earliest
+	}
+	return changed
 }
 
 // NativeBackupRecord captures the original native agy token file state before multi-anti modifies it.
@@ -152,11 +263,13 @@ const (
 	SwitchTriggerVerification SwitchTrigger = "verification"
 )
 
-// HookSwitchSignal coordinates an account switch triggered by a Stop hook with the wrapper launcher.
+// HookSwitchSignal coordinates an account or model switch triggered by a Stop hook with the wrapper launcher.
 type HookSwitchSignal struct {
 	ConversationID string        `json:"conversation_id,omitempty"`
 	FromKey        AccountKey    `json:"from_key,omitempty"`
 	ToKey          AccountKey    `json:"to_key"`
+	FromModel      string        `json:"from_model,omitempty"`
+	ToModel        string        `json:"to_model,omitempty"`
 	Pool           QuotaPool     `json:"pool,omitempty"`
 	Trigger        SwitchTrigger `json:"trigger,omitempty"`
 	Reason         string        `json:"reason,omitempty"`

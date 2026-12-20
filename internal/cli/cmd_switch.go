@@ -61,9 +61,36 @@ func (a *App) cmdSwitch(ctx context.Context, args []string, isNext bool) int {
 
 	now, displayLoc := a.observeTime()
 	if len(pos) == 1 {
-		return a.switchToExplicitAccount(ctx, st, paths, pos[0], *force, *jsonOut, now, displayLoc)
+		return a.switchToExplicitAccount(ctx, st, paths, pos[0], targetPool, *force, *jsonOut, now, displayLoc)
 	}
 	return a.switchToNextAccount(ctx, st, paths, *modelFlag, targetPool, *noRefresh, *jsonOut, now, displayLoc)
+}
+
+func accountHasReadyPoolForSwitch(acc domain.Account, targetPool domain.QuotaPool, policy domain.SelectionPolicy, now time.Time) bool {
+	if targetPool != "" {
+		eff, _ := acc.EffectiveHealthForPool(targetPool, now)
+		return eff == domain.HealthReady
+	}
+	if len(acc.PoolCooldowns) > 0 && len(policy.ModelChain) > 0 {
+		for _, m := range policy.ModelChain {
+			p := acc.ResolveTargetPool("", m)
+			if eff, _ := acc.EffectiveHealthForPool(p, now); eff != domain.HealthReady {
+				continue
+			}
+			if acc.Quota != nil {
+				if rem, _, has := acc.Quota.PoolRemainingAt(p, now); has && (rem <= 0 || rem < policy.MinRemainingThreshold) {
+					continue
+				}
+			}
+			return true
+		}
+		return false
+	}
+	if policy.TargetPool != "" {
+		eff, _ := acc.EffectiveHealthForPool(policy.TargetPool, now)
+		return eff == domain.HealthReady
+	}
+	return false
 }
 
 func (a *App) switchToExplicitAccount(
@@ -71,6 +98,7 @@ func (a *App) switchToExplicitAccount(
 	st store.Store,
 	paths platform.Paths,
 	targetArg string,
+	targetPool domain.QuotaPool,
 	force bool,
 	jsonOut bool,
 	now time.Time,
@@ -96,9 +124,13 @@ func (a *App) switchToExplicitAccount(
 			return a.fail(fmt.Errorf("cannot switch to %s: account requires verification (%s; complete verification and run 'multi-anti quota', or pass --force to override)", key, acc.Health.Reason))
 		}
 	case domain.HealthCooldown:
-		if !force {
+		if !force && !accountHasReadyPoolForSwitch(acc, targetPool, state.Policy, now) {
+			until := acc.Health.CooldownUntil
+			if targetPool != "" {
+				_, until = acc.EffectiveHealthForPool(targetPool, now)
+			}
 			rem := " (pass --force to override)"
-			if rt, ok := domain.DescribeReset(acc.Health.CooldownUntil, now, displayLoc); ok && !rt.Due {
+			if rt, ok := domain.DescribeReset(until, now, displayLoc); ok && !rt.Due {
 				rem = fmt.Sprintf(" (resets in %s at %s; pass --force to override)", rt.Compact, rt.AtLocal)
 			}
 			return a.fail(fmt.Errorf("cannot switch to %s: account is in cooldown%s", key, rem))
@@ -156,7 +188,7 @@ func (a *App) switchToExplicitAccount(
 			FromKey: prevActive,
 			ToKey:   key,
 			Reason:  "manual cli switch",
-			Account: ptrAccountView(buildAccountView(finalAcc, updated.ActiveKey, updated.Policy.TargetPool, true, now, displayLoc)),
+			Account: ptrAccountView(buildAccountView(finalAcc, updated.ActiveKey, updated.Policy.TargetPool, true, updated.Policy.MinRemainingThreshold, now, displayLoc)),
 		}
 		if err := writeJSON(a.stdout, view); err != nil {
 			return a.fail(err)
@@ -196,6 +228,10 @@ func (a *App) switchToNextAccount(
 	}
 
 	excluded := make(map[domain.AccountKey]bool)
+	useChain := targetPool == "" && strings.TrimSpace(targetModel) == "" && len(state.Policy.ModelChain) > 0
+	if useChain && state.ActiveKey != "" {
+		excluded[state.ActiveKey] = true
+	}
 	var decision domain.SwitchDecision
 	var chosen domain.Account
 	var encodedToken []byte
@@ -203,14 +239,19 @@ func (a *App) switchToNextAccount(
 	maxAttempts := max(1, len(state.Accounts))
 	selected := false
 	for range maxAttempts {
-		decision = a.selector.Evaluate(state, selector.EvalRequest{
+		evalReq := selector.EvalRequest{
 			CurrentKey:  state.ActiveKey,
 			TargetPool:  targetPool,
 			TargetModel: targetModel,
 			ForceSwitch: state.ActiveKey != "",
 			ExcludeKeys: excluded,
 			Now:         now,
-		})
+		}
+		if useChain {
+			evalReq.ModelChain = state.Policy.ModelChain
+			evalReq.FallbackOrder = state.Policy.FallbackOrder
+		}
+		decision = a.selector.Evaluate(state, evalReq)
 		if decision.Outcome == domain.OutcomeNoneReady || decision.ToKey == "" {
 			return a.fail(formatNoneReadySwitchErr(decision, now))
 		}
@@ -272,6 +313,7 @@ func (a *App) switchToNextAccount(
 			Outcome: decision.Outcome,
 			FromKey: prevActive,
 			ToKey:   chosen.Key,
+			ToModel: decision.ToModel,
 			Reason:  decision.Reason,
 			Pool:    decision.Pool,
 			Trigger: "cli_switch",
@@ -289,10 +331,11 @@ func (a *App) switchToNextAccount(
 			Outcome:   decision.Outcome,
 			FromKey:   prevActive,
 			ToKey:     chosen.Key,
+			ToModel:   decision.ToModel,
 			Pool:      decision.Pool,
 			Reason:    decision.Reason,
 			Remaining: &rem,
-			Account:   ptrAccountView(buildAccountView(finalAcc, updated.ActiveKey, decision.Pool, true, now, displayLoc)),
+			Account:   ptrAccountView(buildAccountView(finalAcc, updated.ActiveKey, decision.Pool, true, updated.Policy.MinRemainingThreshold, now, displayLoc)),
 		}
 		if err := writeJSON(a.stdout, view); err != nil {
 			return a.fail(err)
@@ -305,19 +348,53 @@ func (a *App) switchToNextAccount(
 }
 
 func (a *App) printPostSwitchHints(state domain.StoreState, switchedKey domain.AccountKey, now time.Time) {
-	ranked := a.selector.Rank(state, selector.EvalRequest{
-		CurrentKey: switchedKey,
-		Now:        now,
-	})
-	if len(ranked) > 0 && ranked[0].Eligible && ranked[0].Key != "" && ranked[0].Key != switchedKey {
-		if switchedScore, ok := findCandidateScore(ranked, switchedKey); ok && !switchedScore.Eligible {
-			fmt.Fprintln(a.stdout, formatIneligibleSwitchHint(state, switchedKey, ranked[0].Key, switchedScore.SkipReason, now))
-		} else if state.Policy.Mode != domain.SwitchFillFirst {
-			mode := state.Policy.Mode
-			if !mode.IsValid() {
-				mode = domain.SwitchHighestRemaining
+	if len(state.Policy.ModelChain) > 0 {
+		dec := a.selector.Evaluate(state, selector.EvalRequest{
+			CurrentKey:    switchedKey,
+			ModelChain:    state.Policy.ModelChain,
+			FallbackOrder: state.Policy.FallbackOrder,
+			Now:           now,
+		})
+		if dec.Outcome == domain.OutcomeSwitched && dec.ToKey != "" && dec.ToKey != switchedKey {
+			seenPools := make(map[domain.QuotaPool]bool, len(state.Policy.ModelChain))
+			eligibleOnChain := false
+			for _, m := range state.Policy.ModelChain {
+				p := state.ResolveTargetPool("", m)
+				if seenPools[p] {
+					continue
+				}
+				seenPools[p] = true
+				rankedPool := a.selector.Rank(state, selector.EvalRequest{
+					CurrentKey: switchedKey,
+					TargetPool: p,
+					Now:        now,
+				})
+				if sc, ok := findCandidateScore(rankedPool, switchedKey); ok && sc.Eligible {
+					eligibleOnChain = true
+					break
+				}
 			}
-			fmt.Fprintf(a.stdout, "Note: policy mode is %s; run 'multi-anti run --account %s' to launch this account, or 'multi-anti policy --mode fill_first' to keep switched accounts active.\n", mode, switchedKey)
+			if eligibleOnChain {
+				fmt.Fprintf(a.stdout, "Note: plain 'multi-anti run' will select %s (%s); run 'multi-anti run --account %s' to launch this account.\n", dec.ToKey, dec.ToModel, switchedKey)
+			} else {
+				fmt.Fprintf(a.stdout, "Note: %s is ineligible for automatic selection across model_chain; plain 'multi-anti run' will switch to %s. Run 'multi-anti run --account %s' to launch this account.\n", switchedKey, dec.ToKey, switchedKey)
+			}
+		}
+	} else {
+		ranked := a.selector.Rank(state, selector.EvalRequest{
+			CurrentKey: switchedKey,
+			Now:        now,
+		})
+		if len(ranked) > 0 && ranked[0].Eligible && ranked[0].Key != "" && ranked[0].Key != switchedKey {
+			if switchedScore, ok := findCandidateScore(ranked, switchedKey); ok && !switchedScore.Eligible {
+				fmt.Fprintln(a.stdout, formatIneligibleSwitchHint(state, switchedKey, ranked[0].Key, switchedScore.SkipReason, now))
+			} else if state.Policy.Mode != domain.SwitchFillFirst {
+				mode := state.Policy.Mode
+				if !mode.IsValid() {
+					mode = domain.SwitchHighestRemaining
+				}
+				fmt.Fprintf(a.stdout, "Note: policy mode is %s; run 'multi-anti run --account %s' to launch this account, or 'multi-anti policy --mode fill_first' to keep switched accounts active.\n", mode, switchedKey)
+			}
 		}
 	}
 	if strings.TrimSpace(os.Getenv("SSH_TTY")) == "" {

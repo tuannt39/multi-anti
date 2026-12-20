@@ -14,12 +14,15 @@ import (
 
 // EvalRequest describes the context and constraints for a single account selection evaluation.
 type EvalRequest struct {
-	CurrentKey  domain.AccountKey
-	TargetPool  domain.QuotaPool
-	TargetModel string
-	ForceSwitch bool
-	ExcludeKeys map[domain.AccountKey]bool
-	Now         time.Time
+	CurrentKey    domain.AccountKey
+	CurrentModel  string
+	TargetPool    domain.QuotaPool
+	TargetModel   string
+	ModelChain    []string
+	FallbackOrder domain.FallbackOrder
+	ForceSwitch   bool
+	ExcludeKeys   map[domain.AccountKey]bool
+	Now           time.Time
 }
 
 // CandidateScore summarizes one account's eligibility and ranking inputs.
@@ -54,11 +57,14 @@ type scoredCandidate struct {
 	blockReset *time.Time
 }
 
-// Evaluate picks the best eligible account according to state.Policy or reports OutcomeNoneReady.
+// Evaluate picks the best eligible account (and model when ModelChain is set) or reports OutcomeNoneReady.
 func (s *DefaultSelector) Evaluate(state domain.StoreState, req EvalRequest) domain.SwitchDecision {
 	curKey := resolveCurrentKey(state, req)
-	effectivePool := state.ResolveTargetPool(req.TargetPool, req.TargetModel)
 	mode := resolveMode(state.Policy.Mode)
+	if chain := domain.NormalizeModelChain(req.ModelChain); len(chain) > 0 {
+		return s.evaluateModelChain(state, req, curKey, mode, chain)
+	}
+	effectivePool := state.ResolveTargetPool(req.TargetPool, req.TargetModel)
 	ranked := s.rankCandidates(state, req, curKey, effectivePool, mode)
 
 	if len(ranked) > 0 && ranked[0].score.Eligible {
@@ -98,9 +104,136 @@ func (s *DefaultSelector) Evaluate(state domain.StoreState, req EvalRequest) dom
 	}
 }
 
+func (s *DefaultSelector) evaluateModelChain(
+	state domain.StoreState,
+	req EvalRequest,
+	curKey domain.AccountKey,
+	mode domain.SwitchMode,
+	chain []string,
+) domain.SwitchDecision {
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	order := req.FallbackOrder
+	if order == "" {
+		order = state.Policy.FallbackOrder
+	}
+	if order == "" {
+		order = domain.FallbackModelThenAccount
+	}
+
+	var curPool domain.QuotaPool
+	if cm := strings.TrimSpace(req.CurrentModel); cm != "" {
+		if curAcc, ok := state.Accounts[curKey]; ok {
+			curPool = curAcc.ResolveTargetPool("", cm)
+		} else {
+			curPool = state.ResolveTargetPool("", cm)
+		}
+	}
+
+	var earliestReset *time.Time
+	recordReset := func(t *time.Time) {
+		if t == nil {
+			return
+		}
+		if earliestReset == nil || t.Before(*earliestReset) {
+			earliestReset = copyTimePtr(t)
+		}
+	}
+
+	if order == domain.FallbackModelThenAccount && req.ForceSwitch && curKey != "" && !req.ExcludeKeys[curKey] {
+		if curAcc, ok := state.Accounts[curKey]; ok {
+			for _, m := range chain {
+				p := curAcc.ResolveTargetPool("", m)
+				if curPool != "" && p == curPool {
+					continue
+				}
+				sc := scoreAccount(curAcc, state.Policy, EvalRequest{
+					CurrentKey:  curKey,
+					TargetPool:  p,
+					ExcludeKeys: req.ExcludeKeys,
+					Now:         now,
+				}, curKey, p, now)
+				if sc.score.Eligible {
+					return domain.SwitchDecision{
+						Outcome:            domain.OutcomeSwitched,
+						FromKey:            curKey,
+						ToKey:              curKey,
+						ToModel:            m,
+						Pool:               p,
+						CandidateRemaining: sc.score.Remaining,
+						Reason:             fmt.Sprintf("switched model to %s on %s (%s)", m, curKey, p),
+					}
+				}
+				recordReset(sc.blockReset)
+			}
+			if curPool != "" {
+				curSc := scoreAccount(curAcc, state.Policy, EvalRequest{
+					CurrentKey:  curKey,
+					TargetPool:  curPool,
+					ExcludeKeys: req.ExcludeKeys,
+					Now:         now,
+				}, curKey, curPool, now)
+				recordReset(curSc.blockReset)
+			}
+		}
+	}
+
+	for _, m := range chain {
+		p := state.ResolveTargetPool("", m)
+		forceExcludeCurrent := req.ForceSwitch && curKey != "" && (order == domain.FallbackModelThenAccount || curPool == "" || p == curPool)
+		ranked := s.rankCandidates(state, EvalRequest{
+			CurrentKey:  curKey,
+			TargetPool:  p,
+			ForceSwitch: forceExcludeCurrent,
+			ExcludeKeys: req.ExcludeKeys,
+			Now:         now,
+		}, curKey, p, mode)
+		recordReset(findEarliestReset(ranked))
+		if len(ranked) == 0 || !ranked[0].score.Eligible {
+			continue
+		}
+		best := ranked[0].score
+		outcome := domain.OutcomeSwitched
+		reason := fmt.Sprintf("selected %s on %s by %s", m, best.Key, mode)
+		switch {
+		case !req.ForceSwitch && curKey != "" && best.Key == curKey:
+			outcome = domain.OutcomeKeepCurrent
+			reason = fmt.Sprintf("current account remains selected with %s (%s)", m, mode)
+		case forceExcludeCurrent:
+			reason = fmt.Sprintf("switched from %s to %s (%s) by %s", curKey, best.Key, m, mode)
+		case req.ForceSwitch && best.Key == curKey:
+			reason = fmt.Sprintf("switched model to %s on %s (%s)", m, best.Key, p)
+		}
+		return domain.SwitchDecision{
+			Outcome:            outcome,
+			FromKey:            curKey,
+			ToKey:              best.Key,
+			ToModel:            m,
+			Pool:               p,
+			CandidateRemaining: best.Remaining,
+			Reason:             reason,
+		}
+	}
+
+	return domain.SwitchDecision{
+		Outcome:       domain.OutcomeNoneReady,
+		FromKey:       curKey,
+		Reason:        "no eligible accounts available",
+		Pool:          state.ResolveTargetPool("", chain[0]),
+		EarliestReset: earliestReset,
+	}
+}
+
 // Rank evaluates and sorts all accounts in state, placing eligible candidates first in mode order.
 func (s *DefaultSelector) Rank(state domain.StoreState, req EvalRequest) []CandidateScore {
 	curKey := resolveCurrentKey(state, req)
+	if req.TargetPool == "" && strings.TrimSpace(req.TargetModel) == "" {
+		if chain := domain.NormalizeModelChain(req.ModelChain); len(chain) > 0 {
+			req.TargetPool = state.ResolveTargetPool("", chain[0])
+		}
+	}
 	effectivePool := state.ResolveTargetPool(req.TargetPool, req.TargetModel)
 	mode := resolveMode(state.Policy.Mode)
 	ranked := s.rankCandidates(state, req, curKey, effectivePool, mode)
@@ -173,8 +306,8 @@ func scoreAccount(
 	if req.ExcludeKeys[acc.Key] {
 		score.SkipReason = "excluded"
 		var blockReset *time.Time
-		if acc.Health.EffectiveStatus(now) == domain.HealthCooldown {
-			blockReset = copyTimePtr(acc.Health.CooldownUntil)
+		if effHealth, cooldownUntil := acc.EffectiveHealthForPool(effectivePool, now); effHealth == domain.HealthCooldown {
+			blockReset = copyTimePtr(cooldownUntil)
 		}
 		return scoredCandidate{score: score, blockReset: blockReset}
 	}
@@ -184,12 +317,12 @@ func scoreAccount(
 		return scoredCandidate{score: score}
 	}
 
-	effHealth := acc.Health.EffectiveStatus(now)
+	effHealth, cooldownUntil := acc.EffectiveHealthForPool(effectivePool, now)
 	if effHealth != domain.HealthReady {
 		score.SkipReason = "health_" + string(effHealth)
 		var blockReset *time.Time
 		if effHealth == domain.HealthCooldown {
-			blockReset = laterTime(copyTimePtr(acc.Health.CooldownUntil), blockedQuotaReset(hasPoolData, poolRem, policy.MinRemainingThreshold, poolReset))
+			blockReset = laterTime(copyTimePtr(cooldownUntil), blockedQuotaReset(hasPoolData, poolRem, policy.MinRemainingThreshold, poolReset))
 			if blockReset != nil {
 				score.ResetAt = copyTimePtr(blockReset)
 			}
@@ -539,6 +672,62 @@ func extractRetryDuration(text string) time.Duration {
 	return 0
 }
 
+// MarkAccountPoolCooldown cools down a single quota pool on acc while keeping other pools eligible.
+// It also mirrors the earliest active pool cooldown into acc.Health for legacy single-pool views.
+func MarkAccountPoolCooldown(acc *domain.Account, pool domain.QuotaPool, resetAt *time.Time, reason string, fallback time.Duration, now time.Time) {
+	if acc == nil {
+		return
+	}
+	if pool != domain.PoolGemini && pool != domain.Pool3P {
+		MarkAccountCooldown(acc, resetAt, reason, fallback, now)
+		return
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	until := resolveCooldownUntil(resetAt, fallback, now)
+	cleanedReason := strings.TrimSpace(reason)
+
+	acc.PruneExpiredPoolCooldowns(now)
+	if acc.PoolCooldowns == nil {
+		acc.PoolCooldowns = make(map[domain.QuotaPool]domain.PoolCooldown, 1)
+	}
+	acc.PoolCooldowns[pool] = domain.PoolCooldown{
+		Reason:    cleanedReason,
+		Until:     &until,
+		UpdatedAt: now,
+	}
+
+	var earliest *time.Time
+	for _, pc := range acc.PoolCooldowns {
+		if pc.Until == nil {
+			earliest = nil
+			break
+		}
+		if earliest == nil || pc.Until.Before(*earliest) {
+			earliest = copyTimePtr(pc.Until)
+		}
+	}
+	acc.Health = domain.AccountHealth{
+		Status:        domain.HealthCooldown,
+		Reason:        cleanedReason,
+		CooldownUntil: earliest,
+		UpdatedAt:     now,
+	}
+}
+
+func resolveCooldownUntil(resetAt *time.Time, fallback time.Duration, now time.Time) time.Time {
+	if resetAt != nil && resetAt.After(now) {
+		return resetAt.UTC()
+	}
+	if fallback > 0 {
+		return now.Add(fallback)
+	}
+	return now.Add(domain.DefaultSelectionPolicy().CooldownDefault)
+}
+
 // MarkAccountCooldown transitions acc to HealthCooldown until resetAt (when in the future)
 // or now + fallback otherwise.
 func MarkAccountCooldown(acc *domain.Account, resetAt *time.Time, reason string, fallback time.Duration, now time.Time) {
@@ -550,16 +739,9 @@ func MarkAccountCooldown(acc *domain.Account, resetAt *time.Time, reason string,
 	} else {
 		now = now.UTC()
 	}
+	until := resolveCooldownUntil(resetAt, fallback, now)
 
-	var until time.Time
-	if resetAt != nil && resetAt.After(now) {
-		until = resetAt.UTC()
-	} else if fallback > 0 {
-		until = now.Add(fallback)
-	} else {
-		until = now.Add(domain.DefaultSelectionPolicy().CooldownDefault)
-	}
-
+	acc.PoolCooldowns = nil
 	acc.Health = domain.AccountHealth{
 		Status:        domain.HealthCooldown,
 		Reason:        strings.TrimSpace(reason),
@@ -578,6 +760,7 @@ func MarkAccountNeedsReauth(acc *domain.Account, reason string, now time.Time) {
 	} else {
 		now = now.UTC()
 	}
+	acc.PoolCooldowns = nil
 	acc.Health = domain.AccountHealth{
 		Status:    domain.HealthNeedsReauth,
 		Reason:    strings.TrimSpace(reason),
@@ -595,6 +778,7 @@ func MarkAccountNeedsVerification(acc *domain.Account, reason string, now time.T
 	} else {
 		now = now.UTC()
 	}
+	acc.PoolCooldowns = nil
 	acc.Health = domain.AccountHealth{
 		Status:    domain.HealthNeedsVerification,
 		Reason:    strings.TrimSpace(reason),

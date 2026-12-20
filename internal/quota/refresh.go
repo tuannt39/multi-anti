@@ -135,6 +135,7 @@ func persistRefreshResults(
 				continue
 			}
 
+			acc.PruneExpiredPoolCooldowns(now)
 			if acc.Health.Status == domain.HealthCooldown && acc.Health.EffectiveStatus(now) == domain.HealthReady {
 				acc.Health = domain.AccountHealth{
 					Status:    domain.HealthReady,
@@ -143,12 +144,14 @@ func persistRefreshResults(
 			}
 
 			if errors.Is(res.Err, ErrVerificationRequired) {
+				acc.PoolCooldowns = nil
 				acc.Health = domain.AccountHealth{
 					Status:    domain.HealthNeedsVerification,
 					Reason:    res.Err.Error(),
 					UpdatedAt: now,
 				}
 			} else if !partialOnly && (errors.Is(res.Err, oauth.ErrRefreshRevoked) || errors.Is(res.Err, ErrUnauthorized)) {
+				acc.PoolCooldowns = nil
 				acc.Health = domain.AccountHealth{
 					Status:    domain.HealthNeedsReauth,
 					Reason:    res.Err.Error(),
@@ -294,6 +297,7 @@ func RefreshAccountToken(
 				revoked = true
 				_, _ = st.Update(ctx, func(s *domain.StoreState) error {
 					if a, exists := s.Accounts[key]; exists {
+						a.PoolCooldowns = nil
 						a.Health = domain.AccountHealth{
 							Status:    domain.HealthNeedsReauth,
 							Reason:    refreshErr.Error(),

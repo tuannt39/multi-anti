@@ -3002,3 +3002,643 @@ func TestHandleStopDoesNotReuseExhaustedNativeTokenAndRecordsPool(t *testing.T) 
 		t.Fatalf("signal = %+v, want ToKey=%q Pool=%q", sig, carol.Key, domain.Pool3P)
 	}
 }
+
+func TestHandleStopResolvesSubagentWithSessionStartPrefix(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 16, 0, 5, 0, time.UTC)
+
+	setup := func(t *testing.T) (platform.Paths, store.Store, domain.Account, domain.Account, string) {
+		t.Helper()
+		paths, st := setupIsolatedHookEnv(t)
+		exhaustedAcc := makeHookAccount("elobuddy@example.com", 0.50, "tok-elo", "ref-elo", now.Add(time.Hour))
+		nextAcc := makeHookAccount("tuannt@example.com", 0.90, "tok-tuan", "ref-tuan", now.Add(time.Hour))
+		writeNativeToken(t, paths, exhaustedAcc)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = exhaustedAcc.Key
+			s.Accounts[exhaustedAcc.Key] = exhaustedAcc
+			s.Accounts[nextAcc.Key] = nextAcc
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MULTI_ANTI_ACCOUNT", string(exhaustedAcc.Key))
+		t.Setenv("MULTI_ANTI_RUN_ID", "run-sdk-prefix")
+		return paths, st, exhaustedAcc, nextAcc, filepath.Join(t.TempDir(), "brain")
+	}
+
+	writeTranscript := func(t *testing.T, brainDir, convID string, steps []map[string]any) string {
+		t.Helper()
+		p := filepath.Join(brainDir, convID, ".system_generated", "logs", "transcript.jsonl")
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var b strings.Builder
+		for _, step := range steps {
+			raw, err := json.Marshal(step)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.Write(raw)
+			b.WriteByte('\n')
+		}
+		if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	quotaErr := "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h28m12s."
+
+	t.Run("single subagent with SYSTEM_SDK line 0 and large SYSTEM sender line 1", func(t *testing.T) {
+		paths, st, _, nextAcc, brainDir := setup(t)
+		rootID := "54aac184-0ca0-49e3-9be2-8a39245b1d38"
+		subID := "58e9c2e3-ac8b-4fdd-a405-568ae593a61d"
+
+		writeTranscript(t, brainDir, rootID, []map[string]any{
+			{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>\nhi\n</USER_REQUEST>"},
+		})
+		largePrompt := strings.Repeat("x", 22*1024)
+		subTranscript := writeTranscript(t, brainDir, subID, []map[string]any{
+			{"step_index": 0, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "content": "SessionStart multi-anti table"},
+			{"step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "[Message] timestamp=2026-12-20T15:58:20Z sender=" + rootID + " priority=MESSAGE_PRIORITY_HIGH content=" + largePrompt},
+			{"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "working"},
+		})
+
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		stdin, _ := json.Marshal(HookInput{
+			ConversationID:    subID,
+			TranscriptPath:    subTranscript,
+			ModelName:         "gemini-helium-high",
+			TerminationReason: "ERROR",
+			Error:             quotaErr,
+		})
+		if _, err := h.HandleStop(ctx, stdin); err != nil {
+			t.Fatalf("HandleStop() error = %v", err)
+		}
+
+		runSig, ok, err := ReadRunSwitchSignal(paths, "run-sdk-prefix")
+		if err != nil || !ok || runSig.ConversationID != rootID || runSig.ToKey != nextAcc.Key {
+			t.Fatalf("ReadRunSwitchSignal() = (%+v, %v, %v), want ConversationID=%q ToKey=%q", runSig, ok, err, rootID, nextAcc.Key)
+		}
+		latestSig, ok, err := ReadLatestSwitchSignal(paths)
+		if err != nil || !ok || latestSig.ConversationID != rootID || latestSig.ToKey != nextAcc.Key {
+			t.Fatalf("ReadLatestSwitchSignal() = (%+v, %v, %v), want ConversationID=%q ToKey=%q", latestSig, ok, err, rootID, nextAcc.Key)
+		}
+	})
+
+	t.Run("nested grandchild -> child -> root all with SYSTEM_SDK prefixes", func(t *testing.T) {
+		paths, st, _, nextAcc, brainDir := setup(t)
+		rootID := "11111111-1111-1111-1111-111111111111"
+		childID := "22222222-2222-2222-2222-222222222222"
+		grandchildID := "33333333-3333-3333-3333-333333333333"
+
+		writeTranscript(t, brainDir, rootID, []map[string]any{
+			{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>\nstart\n</USER_REQUEST>"},
+			{"step_index": 1, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "content": "SessionStart"},
+			{"step_index": 2, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "[Message] sender=" + childID + " done"},
+		})
+		writeTranscript(t, brainDir, childID, []map[string]any{
+			{"step_index": 0, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "content": "SessionStart"},
+			{"step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "[Message] sender=" + rootID + " delegate"},
+		})
+		grandchildTranscript := writeTranscript(t, brainDir, grandchildID, []map[string]any{
+			{"step_index": 0, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "content": "SessionStart"},
+			{"step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "[Message] sender=" + childID + " leaf"},
+		})
+
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		stdin, _ := json.Marshal(HookInput{
+			ConversationID:    grandchildID,
+			TranscriptPath:    grandchildTranscript,
+			ModelName:         "gemini-helium-high",
+			TerminationReason: "ERROR",
+			Error:             quotaErr,
+		})
+		if _, err := h.HandleStop(ctx, stdin); err != nil {
+			t.Fatalf("HandleStop() error = %v", err)
+		}
+
+		runSig, ok, err := ReadRunSwitchSignal(paths, "run-sdk-prefix")
+		if err != nil || !ok || runSig.ConversationID != rootID || runSig.ToKey != nextAcc.Key {
+			t.Fatalf("ReadRunSwitchSignal() = (%+v, %v, %v), want ConversationID=%q ToKey=%q", runSig, ok, err, rootID, nextAcc.Key)
+		}
+	})
+
+	t.Run("root conversation with later subagent reply never resolves downward", func(t *testing.T) {
+		paths, st, _, _, brainDir := setup(t)
+		rootID := "44444444-4444-4444-4444-444444444444"
+		subID := "55555555-5555-5555-5555-555555555555"
+
+		rootTranscript := writeTranscript(t, brainDir, rootID, []map[string]any{
+			{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>\nroot\n</USER_REQUEST>"},
+			{"step_index": 1, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "content": "SessionStart"},
+			{"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "invoked subagent"},
+			{"step_index": 3, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "[Message] sender=" + subID + " report"},
+		})
+
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		stdin, _ := json.Marshal(HookInput{
+			ConversationID:    rootID,
+			TranscriptPath:    rootTranscript,
+			ModelName:         "gemini-4-neon-xhigh",
+			TerminationReason: "ERROR",
+			Error:             quotaErr,
+		})
+		if _, err := h.HandleStop(ctx, stdin); err != nil {
+			t.Fatalf("HandleStop() error = %v", err)
+		}
+
+		runSig, ok, err := ReadRunSwitchSignal(paths, "run-sdk-prefix")
+		if err != nil || !ok || runSig.ConversationID != rootID {
+			t.Fatalf("ReadRunSwitchSignal() = (%+v, %v, %v), want ConversationID=%q", runSig, ok, err, rootID)
+		}
+	})
+
+	t.Run("unreadable subagent Stop does not clobber existing root run signal", func(t *testing.T) {
+		rootID := "66666666-6666-6666-6666-666666666666"
+		cases := []struct {
+			name string
+			make func(t *testing.T, brainDir, subID string) string
+		}{
+			{
+				name: "missing transcript",
+				make: func(_ *testing.T, brainDir, subID string) string {
+					return filepath.Join(brainDir, subID, ".system_generated", "logs", "transcript.jsonl")
+				},
+			},
+			{
+				name: "empty transcript",
+				make: func(t *testing.T, brainDir, subID string) string {
+					return writeTranscript(t, brainDir, subID, nil)
+				},
+			},
+			{
+				name: "SYSTEM_SDK only transcript",
+				make: func(t *testing.T, brainDir, subID string) string {
+					return writeTranscript(t, brainDir, subID, []map[string]any{
+						{"step_index": 0, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "content": "SessionStart"},
+					})
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				paths, st, _, _, brainDir := setup(t)
+				subID := "77777777-7777-7777-7777-777777777777"
+				rootTranscript := writeTranscript(t, brainDir, rootID, []map[string]any{
+					{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>\nhi\n</USER_REQUEST>"},
+				})
+				subTranscript := tc.make(t, brainDir, subID)
+
+				h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+				rootStdin, _ := json.Marshal(HookInput{
+					ConversationID:    rootID,
+					TranscriptPath:    rootTranscript,
+					ModelName:         "gemini-4-neon-xhigh",
+					TerminationReason: "ERROR",
+					Error:             quotaErr,
+				})
+				if _, err := h.HandleStop(ctx, rootStdin); err != nil {
+					t.Fatalf("HandleStop(root) error = %v", err)
+				}
+
+				subStdin, _ := json.Marshal(HookInput{
+					ConversationID:    subID,
+					TranscriptPath:    subTranscript,
+					ModelName:         "gemini-helium-high",
+					TerminationReason: "ERROR",
+					Error:             quotaErr,
+				})
+				if _, err := h.HandleStop(ctx, subStdin); err != nil {
+					t.Fatalf("HandleStop(sub) error = %v", err)
+				}
+
+				runSig, ok, err := ReadRunSwitchSignal(paths, "run-sdk-prefix")
+				if err != nil || !ok || runSig.ConversationID != rootID {
+					t.Fatalf("ReadRunSwitchSignal() = (%+v, %v, %v), want ConversationID=%q", runSig, ok, err, rootID)
+				}
+				latestSig, ok, err := ReadLatestSwitchSignal(paths)
+				if err != nil || !ok || latestSig.ConversationID != rootID {
+					t.Fatalf("ReadLatestSwitchSignal() = (%+v, %v, %v), want ConversationID=%q", latestSig, ok, err, rootID)
+				}
+				if _, statErr := os.Stat(SignalPath(paths, subID)); !os.IsNotExist(statErr) {
+					t.Fatalf("expected %s not to exist, statErr=%v", SignalPath(paths, subID), statErr)
+				}
+			})
+		}
+	})
+
+	t.Run("confirmed root Stop upgrades earlier unconfirmed subagent run signal", func(t *testing.T) {
+		paths, st, _, _, brainDir := setup(t)
+		rootID := "88888888-8888-8888-8888-888888888888"
+		subID := "99999999-9999-9999-9999-999999999999"
+
+		rootTranscript := writeTranscript(t, brainDir, rootID, []map[string]any{
+			{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>\nhi\n</USER_REQUEST>"},
+		})
+		missingSubTranscript := filepath.Join(brainDir, subID, ".system_generated", "logs", "transcript.jsonl")
+
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		subStdin, _ := json.Marshal(HookInput{
+			ConversationID:    subID,
+			TranscriptPath:    missingSubTranscript,
+			ModelName:         "gemini-helium-high",
+			TerminationReason: "ERROR",
+			Error:             quotaErr,
+		})
+		if _, err := h.HandleStop(ctx, subStdin); err != nil {
+			t.Fatalf("HandleStop(sub) error = %v", err)
+		}
+		if _, ok, _ := ReadSwitchSignal(paths, subID); !ok {
+			t.Fatalf("expected initial unconfirmed sub signal file %s to exist", SignalPath(paths, subID))
+		}
+
+		rootStdin, _ := json.Marshal(HookInput{
+			ConversationID:    rootID,
+			TranscriptPath:    rootTranscript,
+			ModelName:         "gemini-4-neon-xhigh",
+			TerminationReason: "ERROR",
+			Error:             quotaErr,
+		})
+		if _, err := h.HandleStop(ctx, rootStdin); err != nil {
+			t.Fatalf("HandleStop(root) error = %v", err)
+		}
+
+		runSig, ok, err := ReadRunSwitchSignal(paths, "run-sdk-prefix")
+		if err != nil || !ok || runSig.ConversationID != rootID {
+			t.Fatalf("ReadRunSwitchSignal() = (%+v, %v, %v), want ConversationID=%q", runSig, ok, err, rootID)
+		}
+		latestSig, ok, err := ReadLatestSwitchSignal(paths)
+		if err != nil || !ok || latestSig.ConversationID != rootID {
+			t.Fatalf("ReadLatestSwitchSignal() = (%+v, %v, %v), want ConversationID=%q", latestSig, ok, err, rootID)
+		}
+		if _, statErr := os.Stat(SignalPath(paths, subID)); !os.IsNotExist(statErr) {
+			t.Fatalf("expected stale sub signal %s to be removed, statErr=%v", SignalPath(paths, subID), statErr)
+		}
+	})
+}
+
+func TestHandleStopModelChainAndStatusLinePoolCooldown(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 16, 30, 0, 0, time.UTC)
+	orch := "gemini-pro-orchestrator-neon"
+	claude := "claude-opus-5-5-high"
+
+	mkDualAccount := func(email, tok, ref string, gemRem, p3Rem float64) domain.Account {
+		acc := makeHookAccount(email, gemRem, tok, ref, now.Add(time.Hour))
+		acc.Quota.Buckets = append(acc.Quota.Buckets, domain.QuotaBucket{
+			GroupID: "3p-5h", Pool: domain.Pool3P, Window: domain.Window5h, RemainingFraction: p3Rem,
+		})
+		return acc
+	}
+
+	paths, st := setupIsolatedHookEnv(t)
+	acc1 := mkDualAccount("acc1@example.com", "tok-1", "ref-1", 0.90, 1.00)
+	acc2 := mkDualAccount("acc2@example.com", "tok-2", "ref-2", 0.80, 1.00)
+	writeNativeToken(t, paths, acc1)
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = acc1.Key
+		s.Accounts[acc1.Key] = acc1
+		s.Accounts[acc2.Key] = acc2
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("MULTI_ANTI_ACCOUNT", string(acc1.Key))
+	t.Setenv("MULTI_ANTI_MODEL", orch)
+	t.Setenv("MULTI_ANTI_MODEL_CHAIN", orch+","+claude)
+	t.Setenv("MULTI_ANTI_FALLBACK_ORDER", string(domain.FallbackModelThenAccount))
+	t.Setenv("MULTI_ANTI_RUN_ID", "run-chain")
+
+	h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+
+	step1Stdin, _ := json.Marshal(HookInput{
+		ConversationID:    "conv-chain-1",
+		ModelName:         "gemini-helium-xhigh",
+		TerminationReason: "ERROR",
+		Error:             "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h30m.",
+	})
+	if _, err := h.HandleStop(ctx, step1Stdin); err != nil {
+		t.Fatalf("HandleStop(step1) error = %v", err)
+	}
+
+	sig1, ok, err := ReadRunSwitchSignal(paths, "run-chain")
+	if err != nil || !ok || sig1.ToKey != acc1.Key || sig1.ToModel != claude || sig1.Pool != domain.Pool3P {
+		t.Fatalf("step1 signal = (%+v, %v, %v), want ToKey=%q ToModel=%q Pool=3p", sig1, ok, err, acc1.Key, claude)
+	}
+	st1, _ := st.Load(ctx)
+	if eff, _ := st1.Accounts[acc1.Key].EffectiveHealthForPool(domain.PoolGemini, now); eff != domain.HealthCooldown {
+		t.Fatalf("acc1 gemini health = %q, want cooldown", eff)
+	}
+	if eff, _ := st1.Accounts[acc1.Key].EffectiveHealthForPool(domain.Pool3P, now); eff != domain.HealthReady {
+		t.Fatalf("acc1 3p health = %q, want ready", eff)
+	}
+	if natID, _, hasNat := readNativeToken(paths); !hasNat || natID.Key != acc1.Key {
+		t.Fatalf("native token unexpectedly swapped on same-account model switch: has=%v id=%+v", hasNat, natID)
+	}
+
+	sl, err := h.HandleStatusLine(ctx, nil)
+	if err != nil {
+		t.Fatalf("HandleStatusLine() error = %v", err)
+	}
+	if !strings.Contains(sl, "gemini cd 1h30m") {
+		t.Fatalf("statusline missing gemini cd label:\n%s", sl)
+	}
+
+	dupStdin, _ := json.Marshal(HookInput{
+		ConversationID:    "conv-chain-sub",
+		ModelName:         "gemini-4-neon-xhigh",
+		TerminationReason: "ERROR",
+		Error:             "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h30m.",
+	})
+	dupOut, err := h.HandleStop(ctx, dupStdin)
+	if err != nil {
+		t.Fatalf("HandleStop(dup) error = %v", err)
+	}
+	if !strings.Contains(string(dupOut), "already switched model") {
+		t.Fatalf("expected same-account dedup message, got %s", dupOut)
+	}
+	if sigDup, _, _ := ReadRunSwitchSignal(paths, "run-chain"); sigDup.ToKey != acc1.Key || sigDup.ToModel != claude {
+		t.Fatalf("dup hook overwrote same-account signal: %+v", sigDup)
+	}
+
+	manualClaudeStdin, _ := json.Marshal(HookInput{
+		ConversationID:    "conv-chain-1",
+		ModelName:         claude,
+		TerminationReason: "ERROR",
+		Error:             "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h.",
+	})
+	if _, err := h.HandleStop(ctx, manualClaudeStdin); err != nil {
+		t.Fatalf("HandleStop(manualClaude) error = %v", err)
+	}
+	sigAfterManual, ok, err := ReadRunSwitchSignal(paths, "run-chain")
+	if err != nil || !ok || sigAfterManual.ToKey != acc2.Key || sigAfterManual.ToModel != orch || sigAfterManual.Pool != domain.PoolGemini {
+		t.Fatalf("manual claude 429 signal = (%+v, %v, %v), want ToKey=%q ToModel=%q Pool=gemini", sigAfterManual, ok, err, acc2.Key, orch)
+	}
+	if natID, _, hasNat := readNativeToken(paths); !hasNat || natID.Key != acc2.Key {
+		t.Fatalf("expected native token staged for acc2, got has=%v id=%+v", hasNat, natID)
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  string
+	}{
+		{"401", "UNAUTHENTICATED: Token has been expired or revoked"},
+		{"403", "Verification Required\nError ID: 96a1145b-5363-424a-a1ec-93c983eaac7c-9999"},
+	} {
+		t.Run("account-wide "+tc.name+" skips Claude", func(t *testing.T) {
+			p2, s2 := setupIsolatedHookEnv(t)
+			a1 := mkDualAccount("a1@example.com", "t1", "r1", 0.90, 1.00)
+			a2 := mkDualAccount("a2@example.com", "t2", "r2", 0.80, 1.00)
+			writeNativeToken(t, p2, a1)
+			if _, err := s2.Update(ctx, func(s *domain.StoreState) error {
+				s.ActiveKey = a1.Key
+				s.Accounts[a1.Key] = a1
+				s.Accounts[a2.Key] = a2
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("MULTI_ANTI_ACCOUNT", string(a1.Key))
+			t.Setenv("MULTI_ANTI_MODEL", orch)
+			t.Setenv("MULTI_ANTI_RUN_ID", "run-auth-"+tc.name)
+			h2 := NewHandler(HandlerConfig{Store: s2, Now: func() time.Time { return now }})
+			in, _ := json.Marshal(HookInput{
+				ConversationID:    "conv-auth-" + tc.name,
+				ModelName:         orch,
+				TerminationReason: "ERROR",
+				Error:             tc.err,
+			})
+			if _, err := h2.HandleStop(ctx, in); err != nil {
+				t.Fatalf("HandleStop(%s) error = %v", tc.name, err)
+			}
+			sig, ok, err := ReadRunSwitchSignal(p2, "run-auth-"+tc.name)
+			if err != nil || !ok || sig.ToKey != a2.Key || sig.ToModel != orch {
+				t.Fatalf("%s signal = (%+v, %v, %v), want ToKey=%q ToModel=%q", tc.name, sig, ok, err, a2.Key, orch)
+			}
+		})
+	}
+}
+
+func TestHandleStopStayOnCurrentAndSessionStartStatusLinePoolCooldown(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 17, 0, 0, 0, time.UTC)
+	orch := "gemini-pro-orchestrator-neon"
+	claude := "claude-opus-5-5-high"
+
+	mkDual := func(email, tok, ref string, gemRem, p3Rem float64) domain.Account {
+		acc := makeHookAccount(email, gemRem, tok, ref, now.Add(time.Hour))
+		acc.Quota.Buckets = append(acc.Quota.Buckets, domain.QuotaBucket{
+			GroupID: "3p-5h", Pool: domain.Pool3P, Window: domain.Window5h, RemainingFraction: p3Rem,
+		})
+		return acc
+	}
+
+	t.Run("rogue gemini subagent 429 while already on claude persists cooldown without switch signal", func(t *testing.T) {
+		paths, st := setupIsolatedHookEnv(t)
+		alice := mkDual("alice@example.com", "tok-a", "ref-a", 0.50, 1.00)
+		bob := mkDual("bob@example.com", "tok-b", "ref-b", 0.80, 1.00)
+		writeNativeToken(t, paths, alice)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = alice.Key
+			s.Policy.ModelChain = []string{orch, claude}
+			s.Policy.FallbackOrder = domain.FallbackModelThenAccount
+			s.Accounts[alice.Key] = alice
+			s.Accounts[bob.Key] = bob
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("MULTI_ANTI_ACCOUNT", string(alice.Key))
+		t.Setenv("MULTI_ANTI_MODEL", claude)
+		t.Setenv("MULTI_ANTI_MODEL_CHAIN", orch+","+claude)
+		t.Setenv("MULTI_ANTI_FALLBACK_ORDER", string(domain.FallbackModelThenAccount))
+		t.Setenv("MULTI_ANTI_RUN_ID", "run-stay")
+
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		in, _ := json.Marshal(HookInput{
+			ConversationID:    "conv-sub-gem",
+			ModelName:         "gemini-helium-high",
+			TerminationReason: "ERROR",
+			Error:             "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h.",
+		})
+		out, err := h.HandleStop(ctx, in)
+		if err != nil {
+			t.Fatalf("HandleStop() error = %v", err)
+		}
+		var stopOut StopOutput
+		if err := json.Unmarshal(out, &stopOut); err != nil {
+			t.Fatal(err)
+		}
+		want := "staying on alice@example.com (claude-opus-5-5-high); gemini pool in cooldown"
+		if !strings.Contains(stopOut.Reason, want) {
+			t.Fatalf("StopOutput.Reason = %q, want substring %q", stopOut.Reason, want)
+		}
+		if _, ok, _ := ReadRunSwitchSignal(paths, "run-stay"); ok {
+			t.Fatalf("expected no run switch signal on stayOnCurrent")
+		}
+		if _, ok, _ := ReadLatestSwitchSignal(paths); ok {
+			t.Fatalf("expected no latest switch signal on stayOnCurrent")
+		}
+		after, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.LastSwitch != nil {
+			t.Fatalf("expected LastSwitch to remain nil, got %+v", after.LastSwitch)
+		}
+		if eff, _ := after.Accounts[alice.Key].EffectiveHealthForPool(domain.PoolGemini, now); eff != domain.HealthCooldown {
+			t.Fatalf("alice gemini health = %q, want cooldown", eff)
+		}
+		if eff, _ := after.Accounts[alice.Key].EffectiveHealthForPool(domain.Pool3P, now); eff != domain.HealthReady {
+			t.Fatalf("alice 3p health = %q, want ready", eff)
+		}
+	})
+
+	t.Run("HandleSessionStart counts partial-pool cooldown account ready under ModelChain", func(t *testing.T) {
+		paths, st := setupIsolatedHookEnv(t)
+		until := now.Add(45 * time.Minute)
+		alice := mkDual("alice@example.com", "tok-a", "ref-a", 0.0, 1.00)
+		alice.Health = domain.AccountHealth{Status: domain.HealthCooldown, CooldownUntil: &until, UpdatedAt: now}
+		alice.PoolCooldowns = map[domain.QuotaPool]domain.PoolCooldown{
+			domain.PoolGemini: {Reason: "429", Until: &until, UpdatedAt: now},
+		}
+		bob := mkDual("bob@example.com", "tok-b", "ref-b", 0.70, 1.00)
+		writeNativeToken(t, paths, alice)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = alice.Key
+			s.Policy.ModelChain = []string{orch, claude}
+			s.Policy.FallbackOrder = domain.FallbackModelThenAccount
+			s.Accounts[alice.Key] = alice
+			s.Accounts[bob.Key] = bob
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MULTI_ANTI_MODEL", claude)
+		t.Setenv("MULTI_ANTI_MODEL_CHAIN", "")
+		t.Setenv("MULTI_ANTI_NO_REFRESH", "1")
+
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		out, err := h.HandleSessionStart(ctx, []byte(`{"conversationId":"c-pool-cd","modelName":"gemini-pro-orchestrator-neon"}`))
+		if err != nil {
+			t.Fatalf("HandleSessionStart() error = %v", err)
+		}
+		s := string(out)
+		for _, want := range []string{"[claude-opus-5-5-high]", "gemini cd", "100% remaining", "ready: 2/2"} {
+			if !strings.Contains(s, want) {
+				t.Fatalf("SessionStart output missing %q:\n%s", want, s)
+			}
+		}
+	})
+
+	t.Run("HandleStatusLine uses ModelChain with model ID and respects MULTI_ANTI_MODEL_CHAIN=none", func(t *testing.T) {
+		paths, st := setupIsolatedHookEnv(t)
+		alice := mkDual("alice@example.com", "tok-a", "ref-a", 0.0, 0.0)
+		bob := mkDual("bob@example.com", "tok-b", "ref-b", 0.0, 1.00)
+		writeNativeToken(t, paths, alice)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = alice.Key
+			s.Policy.ModelChain = []string{orch, claude}
+			s.Policy.FallbackOrder = domain.FallbackModelThenAccount
+			s.Accounts[alice.Key] = alice
+			s.Accounts[bob.Key] = bob
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MULTI_ANTI_MODEL_CHAIN", "")
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		payload := []byte(`{"email":"alice@example.com","model":{"id":"gemini-pro-orchestrator-neon"}}`)
+		out, err := h.HandleStatusLine(ctx, payload)
+		if err != nil {
+			t.Fatalf("HandleStatusLine() error = %v", err)
+		}
+		if !strings.Contains(out, "> bob@example.com") {
+			t.Fatalf("expected bob marked next under ModelChain even with model ID set:\n%s", out)
+		}
+
+		t.Setenv("MULTI_ANTI_MODEL_CHAIN", "none")
+		pinnedOut, err := h.HandleStatusLine(ctx, payload)
+		if err != nil {
+			t.Fatalf("HandleStatusLine(pinned) error = %v", err)
+		}
+		if strings.Contains(pinnedOut, "> bob@example.com") {
+			t.Fatalf("expected pinned statusline to suppress ModelChain next marker:\n%s", pinnedOut)
+		}
+	})
+
+	t.Run("HandleStatusLine sorts by ModelChain[0] even when model ID is claude", func(t *testing.T) {
+		paths, st := setupIsolatedHookEnv(t)
+		alice := mkDual("alice@example.com", "tok-a", "ref-a", 0.50, 0.20)
+		bob := mkDual("bob@example.com", "tok-b", "ref-b", 0.90, 0.10)
+		carol := mkDual("carol@example.com", "tok-c", "ref-c", 0.20, 0.95)
+		writeNativeToken(t, paths, alice)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = alice.Key
+			s.Policy.ModelChain = []string{orch, claude}
+			s.Policy.FallbackOrder = domain.FallbackModelThenAccount
+			s.Accounts[alice.Key] = alice
+			s.Accounts[bob.Key] = bob
+			s.Accounts[carol.Key] = carol
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MULTI_ANTI_MODEL_CHAIN", "")
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		out, err := h.HandleStatusLine(ctx, []byte(`{"email":"alice@example.com","model":{"id":"claude-opus-5-5-high"}}`))
+		if err != nil {
+			t.Fatalf("HandleStatusLine() error = %v", err)
+		}
+		lines := strings.Split(out, "\n")
+		if len(lines) < 4 || !strings.HasPrefix(lines[2], "> bob@example.com") {
+			t.Fatalf("expected bob marked next using ModelChain[0]=gemini:\n%s", out)
+		}
+		if !strings.Contains(lines[3], "carol@example.com") {
+			t.Fatalf("expected carol sorted after bob by ModelChain[0]=gemini:\n%s", out)
+		}
+	})
+
+	t.Run("writeStopSwitchSignal preserves root ConversationID when unconfirmed subagent advances target", func(t *testing.T) {
+		paths, _ := setupIsolatedHookEnv(t)
+		t.Setenv("MULTI_ANTI_RUN_ID", "run-preserve-root")
+
+		writeStopSwitchSignal(paths, domain.HookSwitchSignal{
+			ConversationID: "root-conv-1111",
+			FromKey:        "acc1@example.com",
+			ToKey:          "acc1@example.com",
+			FromModel:      orch,
+			ToModel:        claude,
+			Pool:           domain.Pool3P,
+			Trigger:        domain.SwitchTriggerQuota,
+			Reason:         "gemini 429",
+			At:             now,
+		}, true)
+		writeStopSwitchSignal(paths, domain.HookSwitchSignal{
+			ConversationID: "sub-conv-2222",
+			FromKey:        "acc1@example.com",
+			ToKey:          "acc2@example.com",
+			FromModel:      orch,
+			ToModel:        orch,
+			Pool:           domain.PoolGemini,
+			Trigger:        domain.SwitchTriggerQuota,
+			Reason:         "claude 429",
+			At:             now.Add(time.Second),
+		}, false)
+
+		sig, ok, err := ReadRunSwitchSignal(paths, "run-preserve-root")
+		if err != nil || !ok {
+			t.Fatalf("ReadRunSwitchSignal() = (%+v, %v, %v)", sig, ok, err)
+		}
+		if sig.ToKey != "acc2@example.com" || sig.ConversationID != "root-conv-1111" {
+			t.Fatalf("expected target advanced to acc2 while preserving root-conv-1111, got %+v", sig)
+		}
+		if _, rootExists, _ := ReadSwitchSignal(paths, "root-conv-1111"); !rootExists {
+			t.Fatalf("expected root-conv-1111 signal file preserved")
+		}
+	})
+}

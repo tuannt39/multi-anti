@@ -190,22 +190,30 @@ func (h *Handler) renderStatusLine(state domain.StoreState, activeKey domain.Acc
 		}
 	}
 
-	decision := h.selector.Evaluate(state, selector.EvalRequest{
+	evalReq := selector.EvalRequest{
 		CurrentKey:  activeKey,
 		TargetModel: modelID,
-		ForceSwitch: true,
 		Now:         now,
-	})
+	}
+	nextReq := evalReq
+	nextReq.ForceSwitch = true
+	if modelChain, fallbackOrder := resolveStopModelChain(state.Policy); len(modelChain) > 0 {
+		evalReq.TargetModel = ""
+		evalReq.ModelChain = modelChain
+		evalReq.FallbackOrder = fallbackOrder
+		nextReq.ModelChain = modelChain
+		nextReq.FallbackOrder = fallbackOrder
+		if activeKey != "" {
+			nextReq.ExcludeKeys = map[domain.AccountKey]bool{activeKey: true}
+		}
+	}
+	decision := h.selector.Evaluate(state, nextReq)
 	var nextKey domain.AccountKey
 	if decision.Outcome == domain.OutcomeSwitched && decision.ToKey != "" && decision.ToKey != activeKey {
 		nextKey = decision.ToKey
 	}
 
-	ranked := h.selector.Rank(state, selector.EvalRequest{
-		CurrentKey:  activeKey,
-		TargetModel: modelID,
-		Now:         now,
-	})
+	ranked := h.selector.Rank(state, evalReq)
 
 	seen := make(map[domain.AccountKey]bool, len(state.Accounts))
 	rows := make([]statusTableRow, 0, len(state.Accounts))
@@ -220,7 +228,7 @@ func (h *Handler) renderStatusLine(state domain.StoreState, activeKey domain.Acc
 			marker: "*",
 			label:  displayAccount(acc),
 			snap:   activeSnap,
-			status: formatAccountRowStatus(acc, true, false, now),
+			status: formatAccountRowStatus(acc, state.Policy.MinRemainingThreshold, true, false, now),
 		})
 	}
 
@@ -231,7 +239,7 @@ func (h *Handler) renderStatusLine(state domain.StoreState, activeKey domain.Acc
 				marker: ">",
 				label:  displayAccount(nextAcc),
 				snap:   nextAcc.Quota,
-				status: formatAccountRowStatus(nextAcc, false, true, now),
+				status: formatAccountRowStatus(nextAcc, state.Policy.MinRemainingThreshold, false, true, now),
 			})
 		}
 	}
@@ -249,7 +257,7 @@ func (h *Handler) renderStatusLine(state domain.StoreState, activeKey domain.Acc
 			marker: " ",
 			label:  displayAccount(acc),
 			snap:   acc.Quota,
-			status: formatAccountRowStatus(acc, false, false, now),
+			status: formatAccountRowStatus(acc, state.Policy.MinRemainingThreshold, false, false, now),
 		})
 	}
 
@@ -267,7 +275,7 @@ func (h *Handler) renderStatusLine(state domain.StoreState, activeKey domain.Acc
 				marker: " ",
 				label:  displayAccount(acc),
 				snap:   acc.Quota,
-				status: formatAccountRowStatus(acc, false, false, now),
+				status: formatAccountRowStatus(acc, state.Policy.MinRemainingThreshold, false, false, now),
 			})
 		}
 	}
@@ -301,15 +309,34 @@ type statusTableRow struct {
 	status string
 }
 
-func formatAccountRowStatus(acc domain.Account, isActive, isNext bool, now time.Time) string {
+func formatCooldownLabel(acc domain.Account, threshold float64, now time.Time) string {
+	label := "cooldown"
+	until := acc.Health.CooldownUntil
+	if activePCs := acc.ActivePoolCooldowns(now); len(activePCs) == 1 && acc.Quota != nil {
+		if pc, ok := activePCs[domain.PoolGemini]; ok {
+			if rem, _, has := acc.Quota.PoolRemainingAt(domain.Pool3P, now); has && rem > 0 && rem >= threshold {
+				label = "gemini cd"
+				until = pc.Until
+			}
+		} else if pc, ok := activePCs[domain.Pool3P]; ok {
+			if rem, _, has := acc.Quota.PoolRemainingAt(domain.PoolGemini, now); has && rem > 0 && rem >= threshold {
+				label = "3p cd"
+				until = pc.Until
+			}
+		}
+	}
+	if until != nil && until.After(now) {
+		label += " " + domain.FormatDurationCompact(until.Sub(now))
+	}
+	return label
+}
+
+func formatAccountRowStatus(acc domain.Account, threshold float64, isActive, isNext bool, now time.Time) string {
 	eff := acc.Health.EffectiveStatus(now)
 	var healthStr string
 	switch eff {
 	case domain.HealthCooldown:
-		healthStr = "cooldown"
-		if acc.Health.CooldownUntil != nil && acc.Health.CooldownUntil.After(now) {
-			healthStr += " " + domain.FormatDurationCompact(acc.Health.CooldownUntil.Sub(now))
-		}
+		healthStr = formatCooldownLabel(acc, threshold, now)
 	case domain.HealthNeedsReauth:
 		healthStr = "reauth"
 	case domain.HealthNeedsVerification:

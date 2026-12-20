@@ -435,7 +435,7 @@ func classifyModelString(s string) QuotaPool {
 		switch tok {
 		case "o1", "o3", "o4", "oss", "3p":
 			return Pool3P
-		case "argon", "carbon", "hydrogen", "neon", "orchestrator":
+		case "argon", "carbon", "helium", "hydrogen", "neon", "orchestrator":
 			return PoolGemini
 		}
 	}
