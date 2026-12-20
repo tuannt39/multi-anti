@@ -20,6 +20,9 @@ import (
 // ErrUnauthorized indicates the CloudCode PA endpoint rejected the bearer access token (HTTP 401).
 var ErrUnauthorized = errors.New("cloudcode unauthorized")
 
+// ErrVerificationRequired indicates CloudCode PA blocked the account pending Google account verification (VALIDATION_REQUIRED).
+var ErrVerificationRequired = errors.New("cloudcode verification required")
+
 // FetchOptions configures a single quota fetch operation.
 type FetchOptions struct {
 	IncludeModels bool
@@ -164,9 +167,19 @@ func (f *CloudCodeFetcher) loadCodeAssist(ctx context.Context, token string) (pa
 			Provider     string          `json:"provider"`
 			Unit         string          `json:"unit"`
 		} `json:"availableCredits"`
+		IneligibleTiers []struct {
+			ReasonCode    string `json:"reasonCode"`
+			ReasonMessage string `json:"reasonMessage"`
+		} `json:"ineligibleTiers"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return parsedLoadCodeAssist{}, "", fmt.Errorf("parse loadCodeAssist response: %w", err)
+	}
+	for _, tier := range resp.IneligibleTiers {
+		if strings.EqualFold(strings.TrimSpace(tier.ReasonCode), "VALIDATION_REQUIRED") {
+			msg := SanitizeVerificationMessage(tier.ReasonMessage)
+			return parsedLoadCodeAssist{}, usedEP, fmt.Errorf("loadCodeAssist %w: %s", ErrVerificationRequired, msg)
+		}
 	}
 
 	rawCurrent := extractIDField(resp.CurrentTier)
@@ -413,8 +426,21 @@ func (f *CloudCodeFetcher) postWithProjectRetry(
 	if err != nil {
 		return 0, nil, usedEP, err
 	}
-	if status == http.StatusForbidden && strings.TrimSpace(projectID) != "" {
-		return f.postWithFallback(ctx, prioritizeEndpoint(endpoints, usedEP), path, token, map[string]any{})
+	if status == http.StatusForbidden {
+		if msg, isVerify := parseVerificationRequiredBody(body); isVerify {
+			return status, body, usedEP, fmt.Errorf("%w (HTTP %d): %s", ErrVerificationRequired, status, msg)
+		}
+		if strings.TrimSpace(projectID) != "" {
+			status, body, usedEP, err = f.postWithFallback(ctx, prioritizeEndpoint(endpoints, usedEP), path, token, map[string]any{})
+			if err != nil {
+				return 0, nil, usedEP, err
+			}
+			if status == http.StatusForbidden {
+				if msg, isVerify := parseVerificationRequiredBody(body); isVerify {
+					return status, body, usedEP, fmt.Errorf("%w (HTTP %d): %s", ErrVerificationRequired, status, msg)
+				}
+			}
+		}
 	}
 	return status, body, usedEP, nil
 }
@@ -488,6 +514,11 @@ func shouldFallbackStatus(status int) bool {
 }
 
 func httpStatusError(op string, status int, body []byte) error {
+	if status == http.StatusForbidden {
+		if msg, isVerify := parseVerificationRequiredBody(body); isVerify {
+			return fmt.Errorf("%s %w (HTTP %d): %s", op, ErrVerificationRequired, status, msg)
+		}
+	}
 	snippet := strings.TrimSpace(string(body))
 	if len(snippet) > 256 {
 		snippet = snippet[:256]
@@ -496,6 +527,82 @@ func httpStatusError(op string, status int, body []byte) error {
 		return fmt.Errorf("%s %w (HTTP 401): %s", op, ErrUnauthorized, snippet)
 	}
 	return fmt.Errorf("%s HTTP %d: %s", op, status, snippet)
+}
+
+func hasVerificationPhrase(lower string) bool {
+	return strings.Contains(lower, "verification required") ||
+		strings.Contains(lower, "verification_required") ||
+		strings.Contains(lower, "validation_required") ||
+		strings.Contains(lower, "verify your account")
+}
+
+func parseVerificationRequiredBody(body []byte) (string, bool) {
+	var rpcErr struct {
+		Error struct {
+			Message string `json:"message"`
+			Details []struct {
+				Reason   string            `json:"reason"`
+				Metadata map[string]string `json:"metadata"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &rpcErr); err != nil {
+		if hasVerificationPhrase(strings.ToLower(string(body))) {
+			return SanitizeVerificationMessage(""), true
+		}
+		return "", false
+	}
+
+	matched := false
+	var metaMsg string
+	for _, d := range rpcErr.Error.Details {
+		if strings.EqualFold(strings.TrimSpace(d.Reason), "VALIDATION_REQUIRED") {
+			matched = true
+			if metaMsg == "" {
+				metaMsg = strings.TrimSpace(d.Metadata["validation_error_message"])
+			}
+		}
+	}
+	if !matched && hasVerificationPhrase(strings.ToLower(rpcErr.Error.Message)) {
+		matched = true
+	}
+	if !matched {
+		return "", false
+	}
+
+	rawMsg := metaMsg
+	if rawMsg == "" {
+		rawMsg = rpcErr.Error.Message
+	}
+	return SanitizeVerificationMessage(rawMsg), true
+}
+
+// SanitizeVerificationMessage normalizes a verification error message to a single rune-bounded line
+// without embedded URLs or plt= session tokens.
+func SanitizeVerificationMessage(raw string) string {
+	const fallback = "Verify your account to continue."
+	const maxRunes = 160
+
+	s := strings.ReplaceAll(raw, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	fields := strings.Fields(s)
+	kept := make([]string, 0, len(fields))
+	for _, f := range fields {
+		lower := strings.ToLower(f)
+		if strings.Contains(lower, "http://") || strings.Contains(lower, "https://") || strings.Contains(lower, "plt=") {
+			continue
+		}
+		kept = append(kept, f)
+	}
+	cleaned := strings.TrimSpace(strings.Join(kept, " "))
+	if cleaned == "" {
+		return fallback
+	}
+	runes := []rune(cleaned)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes]) + "..."
+	}
+	return cleaned
 }
 
 func resolveSubscriptionTier(rawPaidTier, rawCurrentTier string) domain.SubscriptionTier {

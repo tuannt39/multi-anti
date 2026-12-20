@@ -310,6 +310,13 @@ func TestDefaultSelectorPoolIsolationAndCooldownPromotion(t *testing.T) {
 					domain.AccountHealth{Status: domain.HealthNeedsReauth, CooldownUntil: &earlierNeedsReauth},
 					nil,
 				),
+				"verify@example.com": makeSelectorAccount(
+					"verify@example.com", 0,
+					domain.AccountHealth{Status: domain.HealthNeedsVerification, CooldownUntil: &earlierNeedsReauth},
+					nil,
+					domain.QuotaBucket{Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: 0.99},
+					domain.QuotaBucket{Pool: domain.Pool3P, Window: domain.Window5h, RemainingFraction: 0.99},
+				),
 				"cd1@example.com": makeSelectorAccount(
 					"cd1@example.com", 0,
 					domain.AccountHealth{Status: domain.HealthCooldown, CooldownUntil: &active2},
@@ -335,6 +342,21 @@ func TestDefaultSelectorPoolIsolationAndCooldownPromotion(t *testing.T) {
 		}
 		if dec.EarliestReset == nil || !dec.EarliestReset.Equal(exhaustedReset) {
 			t.Fatalf("EarliestReset = %v, want %v", dec.EarliestReset, exhaustedReset)
+		}
+		for _, pool := range []domain.QuotaPool{"", domain.PoolGemini, domain.Pool3P} {
+			ranked := sel.Rank(state, EvalRequest{TargetPool: pool, Now: now})
+			var found bool
+			for _, sc := range ranked {
+				if sc.Key == "verify@example.com" {
+					found = true
+					if sc.Eligible || sc.SkipReason != "health_needs_verification" {
+						t.Fatalf("pool %q verify candidate = %+v, want ineligible with health_needs_verification", pool, sc)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("pool %q missing verify@example.com in Rank output", pool)
+			}
 		}
 	})
 }
@@ -688,5 +710,161 @@ func TestIsAuthExpiredErrorAndMarkNeedsReauth(t *testing.T) {
 	MarkAccountNeedsReauth(&acc, "token expired", now)
 	if acc.Health.Status != domain.HealthNeedsReauth || acc.Health.CooldownUntil != nil || acc.Health.Reason != "token expired" || !acc.Health.UpdatedAt.Equal(now) {
 		t.Fatalf("unexpected Health after MarkAccountNeedsReauth: %+v", acc.Health)
+	}
+}
+
+func TestIsVerificationRequiredErrorAndMarkNeedsVerification(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		text string
+		want bool
+	}{
+		{
+			name: "UI verification required with error ID",
+			text: "⚠ Verification Required\nError ID: 96a1145b-5363-424a-a1ec-93c983eaac7c-9110",
+			want: true,
+		},
+		{
+			name: "transport permission denied verify account",
+			text: "transport error (PermissionDenied, HTTP 403): Verify your account to continue.: PERMISSION_DENIED (code 403): Verify your account to continue.",
+			want: true,
+		},
+		{
+			name: "RPC VALIDATION_REQUIRED JSON",
+			text: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"VALIDATION_REQUIRED"}]}}`,
+			want: true,
+		},
+		{
+			name: "account ineligible verify account",
+			text: "Account ineligible: Your current account is not eligible for Antigravity. Verify your account to continue.",
+			want: true,
+		},
+		{
+			name: "uppercase VERIFICATION_REQUIRED",
+			text: "VERIFICATION_REQUIRED",
+			want: true,
+		},
+		{
+			name: "free tier 403 #3501",
+			text: "HTTP 403: #3501 permission denied",
+			want: false,
+		},
+		{
+			name: "generic permission denied",
+			text: "PERMISSION_DENIED (code 403): permission denied",
+			want: false,
+		},
+		{
+			name: "space separated validation required",
+			text: "schema validation required for field email",
+			want: false,
+		},
+		{
+			name: "signature verification failed",
+			text: "compile failed: verification of signature failed",
+			want: false,
+		},
+		{
+			name: "quota exhausted 429",
+			text: "429 RESOURCE_EXHAUSTED",
+			want: false,
+		},
+		{
+			name: "auth expired 401",
+			text: "401 UNAUTHENTICATED",
+			want: false,
+		},
+		{
+			name: "line number 403",
+			text: "syntax error on line 403",
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := IsVerificationRequiredError(tc.text); got != tc.want {
+				t.Fatalf("IsVerificationRequiredError(%q) = %v, want %v", tc.text, got, tc.want)
+			}
+		})
+	}
+
+	now := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	until := now.Add(time.Hour)
+	acc := makeSelectorAccount("alice@example.com", 0, domain.AccountHealth{
+		Status:        domain.HealthCooldown,
+		Reason:        "old cooldown",
+		CooldownUntil: &until,
+		UpdatedAt:     now.Add(-time.Minute),
+	}, nil, domain.QuotaBucket{Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: 0.87})
+
+	MarkAccountNeedsVerification(&acc, "verification required", now)
+	if acc.Health.Status != domain.HealthNeedsVerification || acc.Health.CooldownUntil != nil || acc.Health.Reason != "verification required" || !acc.Health.UpdatedAt.Equal(now) {
+		t.Fatalf("unexpected Health after MarkAccountNeedsVerification: %+v", acc.Health)
+	}
+	if acc.Quota == nil || len(acc.Quota.Buckets) != 1 || acc.Quota.Buckets[0].RemainingFraction != 0.87 {
+		t.Fatalf("Quota unexpectedly modified after MarkAccountNeedsVerification: %+v", acc.Quota)
+	}
+}
+
+func TestClassifySwitchError(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		text        string
+		wantTrigger domain.SwitchTrigger
+		wantDur     time.Duration
+	}{
+		{
+			name:        "quota with retry duration",
+			text:        `429 RESOURCE_EXHAUSTED: retryDelay: "45s"`,
+			wantTrigger: domain.SwitchTriggerQuota,
+			wantDur:     45 * time.Second,
+		},
+		{
+			name:        "auth expired",
+			text:        "UNAUTHENTICATED: invalid_grant",
+			wantTrigger: domain.SwitchTriggerAuth,
+		},
+		{
+			name:        "verification required",
+			text:        "⚠ Verification Required\nError ID: 96a1145b-5363-424a-a1ec-93c983eaac7c-9110",
+			wantTrigger: domain.SwitchTriggerVerification,
+		},
+		{
+			name:        "quota takes precedence over auth and verification",
+			text:        "429 RESOURCE_EXHAUSTED UNAUTHENTICATED Verify your account",
+			wantTrigger: domain.SwitchTriggerQuota,
+		},
+		{
+			name:        "auth takes precedence over verification",
+			text:        "401 Unauthorized Verify your account",
+			wantTrigger: domain.SwitchTriggerAuth,
+		},
+		{
+			name:        "ordinary error returns empty trigger",
+			text:        "exit status 1: build failed",
+			wantTrigger: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, dur := ClassifySwitchError(tc.text)
+			if got != tc.wantTrigger {
+				t.Fatalf("ClassifySwitchError(%q) trigger = %q, want %q", tc.text, got, tc.wantTrigger)
+			}
+			if tc.wantDur > 0 {
+				if dur == nil || *dur != tc.wantDur {
+					t.Fatalf("ClassifySwitchError(%q) dur = %v, want %v", tc.text, dur, tc.wantDur)
+				}
+			} else if dur != nil {
+				t.Fatalf("ClassifySwitchError(%q) dur = %v, want nil", tc.text, dur)
+			}
+		})
 	}
 }

@@ -28,16 +28,8 @@ const (
 	maxReasonLen            = 160
 )
 
-type stopSwitchTrigger int
-
-const (
-	stopTriggerNone stopSwitchTrigger = iota
-	stopTriggerQuota
-	stopTriggerAuth
-)
-
-// HandleStop checks for quota exhaustion or auth/token expiry on Stop events, transitions the failing account,
-// stages the next ready account, and records a HookSwitchSignal for the launcher.
+// HandleStop checks for quota exhaustion, auth/token expiry, or account verification blocks on Stop events,
+// transitions the failing account, stages the next ready account, and records a HookSwitchSignal for the launcher.
 func (h *Handler) HandleStop(ctx context.Context, stdin []byte) ([]byte, error) {
 	var input HookInput
 	if err := parseJSONTolerant(stdin, &input); err != nil {
@@ -45,7 +37,7 @@ func (h *Handler) HandleStop(ctx context.Context, stdin []byte) ([]byte, error) 
 	}
 
 	trigger, retryDur, errSnippet := detectStopSwitchError(input)
-	if trigger == stopTriggerNone || h.store == nil {
+	if trigger == "" || h.store == nil {
 		if h.store != nil {
 			_ = RefreshStatusLineCache(ctx, h.store, h.selector, h.currentTime())
 		}
@@ -166,14 +158,18 @@ func (h *Handler) HandleStop(ctx context.Context, stdin []byte) ([]byte, error) 
 	}
 
 	signalReason := finalDecision.Reason
-	if trigger == stopTriggerAuth {
+	switch trigger {
+	case domain.SwitchTriggerAuth:
 		signalReason = "auth expired: " + signalReason
+	case domain.SwitchTriggerVerification:
+		signalReason = "verification required: " + signalReason
 	}
 	_ = WriteSwitchSignal(paths, domain.HookSwitchSignal{
 		ConversationID: rootConvID,
 		FromKey:        currentKey,
 		ToKey:          targetAcc.Key,
 		Pool:           finalDecision.Pool,
+		Trigger:        trigger,
 		Reason:         signalReason,
 		At:             now,
 	})
@@ -250,12 +246,15 @@ func (h *Handler) canReuseSwitchedTarget(state domain.StoreState, key domain.Acc
 	return domain.Account{}, false
 }
 
-func markFailingAccountOnStop(acc *domain.Account, policy domain.SelectionPolicy, modelName string, trigger stopSwitchTrigger, retryDur *time.Duration, errSnippet string, now time.Time) {
-	if trigger == stopTriggerAuth {
+func markFailingAccountOnStop(acc *domain.Account, policy domain.SelectionPolicy, modelName string, trigger domain.SwitchTrigger, retryDur *time.Duration, errSnippet string, now time.Time) {
+	switch trigger {
+	case domain.SwitchTriggerAuth:
 		selector.MarkAccountNeedsReauth(acc, formatAuthReason(errSnippet), now)
-		return
+	case domain.SwitchTriggerVerification:
+		selector.MarkAccountNeedsVerification(acc, formatVerificationReason(errSnippet), now)
+	default:
+		markAccountQuotaCooldown(acc, policy, modelName, retryDur, formatCooldownReason(errSnippet), now)
 	}
-	markAccountQuotaCooldown(acc, policy, modelName, retryDur, formatCooldownReason(errSnippet), now)
 }
 
 func markAccountQuotaCooldown(acc *domain.Account, policy domain.SelectionPolicy, modelName string, retryDur *time.Duration, cooldownReason string, now time.Time) {
@@ -273,7 +272,7 @@ func (h *Handler) syncSkippedStopSwitch(
 	rootConvID string,
 	launchedKey domain.AccountKey,
 	targetAcc domain.Account,
-	trigger stopSwitchTrigger,
+	trigger domain.SwitchTrigger,
 	retryDur *time.Duration,
 	errSnippet string,
 	now time.Time,
@@ -297,6 +296,7 @@ func (h *Handler) syncSkippedStopSwitch(
 			FromKey:        launchedKey,
 			ToKey:          targetAcc.Key,
 			Pool:           targetAcc.ResolveTargetPool(state.Policy.TargetPool, input.ModelName),
+			Trigger:        trigger,
 			Reason:         "already switched to " + displayAccount(targetAcc),
 			At:             now,
 		})
@@ -382,22 +382,12 @@ func (h *Handler) evaluateNext(
 	})
 }
 
-func classifyStopErrorText(text string) (stopSwitchTrigger, *time.Duration) {
-	if ok, dur := selector.IsQuotaExhaustedError(text); ok {
-		return stopTriggerQuota, dur
-	}
-	if selector.IsAuthExpiredError(text) {
-		return stopTriggerAuth, nil
-	}
-	return stopTriggerNone, nil
-}
-
 func isStopErrorReason(reason string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(reason))
 	if upper == "" {
 		return false
 	}
-	for _, tok := range []string{"ERROR", "FAIL", "EXHAUST", "QUOTA", "LIMIT", "RATE", "AUTH", "TOKEN", "UNAUTH"} {
+	for _, tok := range []string{"ERROR", "FAIL", "EXHAUST", "QUOTA", "LIMIT", "RATE", "AUTH", "TOKEN", "UNAUTH", "PERMISSION", "DENIED", "VERIFY", "VERIFICATION", "VALIDATION"} {
 		if strings.Contains(upper, tok) {
 			return true
 		}
@@ -405,12 +395,12 @@ func isStopErrorReason(reason string) bool {
 	return false
 }
 
-func detectStopSwitchError(input HookInput) (stopSwitchTrigger, *time.Duration, string) {
+func detectStopSwitchError(input HookInput) (domain.SwitchTrigger, *time.Duration, string) {
 	if errText := strings.TrimSpace(input.Error); errText != "" {
-		if trigger, dur := classifyStopErrorText(errText); trigger != stopTriggerNone {
-			if trigger == stopTriggerQuota && dur == nil && strings.TrimSpace(input.TranscriptPath) != "" {
+		if trigger, dur := selector.ClassifySwitchError(errText); trigger != "" {
+			if trigger == domain.SwitchTriggerQuota && dur == nil && strings.TrimSpace(input.TranscriptPath) != "" {
 				if tail := readFileTail(input.TranscriptPath, transcriptTailBytes); tail != "" {
-					if tailTrigger, tailDur, _ := detectTranscriptTailSwitchError(tail); tailTrigger == stopTriggerQuota && tailDur != nil {
+					if tailTrigger, tailDur, _ := detectTranscriptTailSwitchError(tail); tailTrigger == domain.SwitchTriggerQuota && tailDur != nil {
 						dur = tailDur
 					}
 				}
@@ -421,10 +411,10 @@ func detectStopSwitchError(input HookInput) (stopSwitchTrigger, *time.Duration, 
 
 	termReason := strings.TrimSpace(input.TerminationReason)
 	if termReason != "" {
-		if trigger, dur := classifyStopErrorText(termReason); trigger != stopTriggerNone {
-			if trigger == stopTriggerQuota && dur == nil && strings.TrimSpace(input.TranscriptPath) != "" {
+		if trigger, dur := selector.ClassifySwitchError(termReason); trigger != "" {
+			if trigger == domain.SwitchTriggerQuota && dur == nil && strings.TrimSpace(input.TranscriptPath) != "" {
 				if tail := readFileTail(input.TranscriptPath, transcriptTailBytes); tail != "" {
-					if tailTrigger, tailDur, _ := detectTranscriptTailSwitchError(tail); tailTrigger == stopTriggerQuota && tailDur != nil {
+					if tailTrigger, tailDur, _ := detectTranscriptTailSwitchError(tail); tailTrigger == domain.SwitchTriggerQuota && tailDur != nil {
 						dur = tailDur
 					}
 				}
@@ -435,15 +425,15 @@ func detectStopSwitchError(input HookInput) (stopSwitchTrigger, *time.Duration, 
 
 	if (isStopErrorReason(termReason) || strings.TrimSpace(input.Error) != "") && strings.TrimSpace(input.TranscriptPath) != "" {
 		if tail := readFileTail(input.TranscriptPath, transcriptTailBytes); tail != "" {
-			if trigger, dur, lineSnippet := detectTranscriptTailSwitchError(tail); trigger != stopTriggerNone {
+			if trigger, dur, lineSnippet := detectTranscriptTailSwitchError(tail); trigger != "" {
 				return trigger, dur, lineSnippet
 			}
 		}
 	}
-	return stopTriggerNone, nil, ""
+	return "", nil, ""
 }
 
-func detectTranscriptTailSwitchError(tail string) (stopSwitchTrigger, *time.Duration, string) {
+func detectTranscriptTailSwitchError(tail string) (domain.SwitchTrigger, *time.Duration, string) {
 	rawLines := strings.Split(tail, "\n")
 	checked := 0
 	for i := len(rawLines) - 1; i >= 0 && checked < 5; i-- {
@@ -476,7 +466,7 @@ func detectTranscriptTailSwitchError(tail string) (stopSwitchTrigger, *time.Dura
 					if c == "" {
 						continue
 					}
-					if trigger, dur := classifyStopErrorText(c); trigger != stopTriggerNone {
+					if trigger, dur := selector.ClassifySwitchError(c); trigger != "" {
 						return trigger, dur, c
 					}
 				}
@@ -484,11 +474,11 @@ func detectTranscriptTailSwitchError(tail string) (stopSwitchTrigger, *time.Dura
 			}
 		}
 
-		if trigger, dur := classifyStopErrorText(line); trigger != stopTriggerNone {
+		if trigger, dur := selector.ClassifySwitchError(line); trigger != "" {
 			return trigger, dur, line
 		}
 	}
-	return stopTriggerNone, nil, ""
+	return "", nil, ""
 }
 
 func readFileTail(path string, maxBytes int64) string {
@@ -582,6 +572,13 @@ func formatCooldownReason(errText string) string {
 
 func formatAuthReason(errText string) string {
 	return formatStopReason("auth/token expired: ", "auth/token expired (hook_stop)", errText)
+}
+
+func formatVerificationReason(errText string) string {
+	if sanitizeSingleLine(errText) == "" {
+		return "verification required (hook_stop)"
+	}
+	return "verification required: " + quota.SanitizeVerificationMessage(errText)
 }
 
 func formatNoneReadyReason(decision domain.SwitchDecision, now time.Time) string {

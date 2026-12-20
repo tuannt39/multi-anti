@@ -282,18 +282,21 @@ func Run(
 		}
 
 		captured := stderrBuf.String() + "\n" + stdoutBuf.String()
-		exhausted, retryDur := selector.IsQuotaExhaustedError(captured)
-		authExpired := !exhausted && selector.IsAuthExpiredError(captured)
-		if !exhausted && !authExpired {
+		trigger, retryDur := selector.ClassifySwitchError(captured)
+		if trigger == "" {
 			return result, nil
 		}
 
 		switchAt := nowFn().UTC()
 		reason := "headless quota exhausted"
-		if authExpired {
+		switch trigger {
+		case domain.SwitchTriggerAuth:
 			markHeadlessNeedsReauth(store.WithNoSync(ctx), st, prepared.Account.Key, switchAt)
 			reason = "headless auth/token expired"
-		} else {
+		case domain.SwitchTriggerVerification:
+			markHeadlessNeedsVerification(store.WithNoSync(ctx), st, prepared.Account.Key, switchAt)
+			reason = "headless verification required"
+		default:
 			markHeadlessCooldown(store.WithNoSync(ctx), st, prepared.Account.Key, opts.TargetPool, opts.Model, retryDur, switchAt)
 		}
 		excluded[prepared.Account.Key] = true
@@ -315,6 +318,18 @@ func markHeadlessNeedsReauth(ctx context.Context, st store.Store, key domain.Acc
 			return nil
 		}
 		selector.MarkAccountNeedsReauth(&acc, "auth/token expired (headless)", now)
+		s.Accounts[key] = acc
+		return nil
+	})
+}
+
+func markHeadlessNeedsVerification(ctx context.Context, st store.Store, key domain.AccountKey, now time.Time) {
+	_, _ = st.Update(ctx, func(s *domain.StoreState) error {
+		acc, ok := s.Accounts[key]
+		if !ok {
+			return nil
+		}
+		selector.MarkAccountNeedsVerification(&acc, "verification required (headless)", now)
 		s.Accounts[key] = acc
 		return nil
 	})
@@ -436,15 +451,32 @@ func runInteractiveWithSignalWatch(
 			}
 			terminateInteractiveChild(cmd, waitCh)
 			if stderr != nil {
-				reasonLower := strings.ToLower(s.Reason)
-				if strings.Contains(reasonLower, "auth") || strings.Contains(reasonLower, "token") {
+				switch resolveSignalTrigger(s) {
+				case domain.SwitchTriggerAuth:
 					fmt.Fprintf(stderr, "\n[multi-anti] Auth/token expired on %s; switching to %s and continuing session...\n", fromKey, s.ToKey)
-				} else {
+				case domain.SwitchTriggerVerification:
+					fmt.Fprintf(stderr, "\n[multi-anti] Verification required on %s; switching to %s and continuing session...\n", fromKey, s.ToKey)
+				default:
 					fmt.Fprintf(stderr, "\n[multi-anti] Quota exhausted on %s; switching to %s and continuing session...\n", fromKey, s.ToKey)
 				}
 			}
 			return s, true, nil
 		}
+	}
+}
+
+func resolveSignalTrigger(sig domain.HookSwitchSignal) domain.SwitchTrigger {
+	if sig.Trigger != "" {
+		return sig.Trigger
+	}
+	reasonLower := strings.ToLower(strings.TrimSpace(sig.Reason))
+	switch {
+	case strings.HasPrefix(reasonLower, "auth expired"):
+		return domain.SwitchTriggerAuth
+	case strings.HasPrefix(reasonLower, "verification required"):
+		return domain.SwitchTriggerVerification
+	default:
+		return domain.SwitchTriggerQuota
 	}
 }
 

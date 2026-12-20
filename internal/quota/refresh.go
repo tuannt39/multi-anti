@@ -90,7 +90,7 @@ func RefreshAndFetchAll(
 	wg.Wait()
 
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		if hasAnySnapshot(results) {
+		if hasAnyPersistablePartialResult(results) {
 			persistCtx, cancel := context.WithTimeout(context.WithoutCancel(syncCtx), 2*time.Second)
 			defer cancel()
 			if finalState, updErr := persistRefreshResults(persistCtx, st, results, now, true); updErr == nil {
@@ -108,9 +108,9 @@ func RefreshAndFetchAll(
 	return results, nil
 }
 
-func hasAnySnapshot(results []AccountRefreshResult) bool {
+func hasAnyPersistablePartialResult(results []AccountRefreshResult) bool {
 	for i := range results {
-		if results[i].Snapshot != nil {
+		if results[i].Snapshot != nil || errors.Is(results[i].Err, ErrVerificationRequired) {
 			return true
 		}
 	}
@@ -122,12 +122,12 @@ func persistRefreshResults(
 	st store.Store,
 	results []AccountRefreshResult,
 	now time.Time,
-	snapshotsOnly bool,
+	partialOnly bool,
 ) (domain.StoreState, error) {
 	return st.Update(ctx, func(s *domain.StoreState) error {
 		for i := range results {
 			res := &results[i]
-			if snapshotsOnly && res.Snapshot == nil {
+			if partialOnly && res.Snapshot == nil && !errors.Is(res.Err, ErrVerificationRequired) {
 				continue
 			}
 			acc, ok := s.Accounts[res.Key]
@@ -142,7 +142,13 @@ func persistRefreshResults(
 				}
 			}
 
-			if !snapshotsOnly && (errors.Is(res.Err, oauth.ErrRefreshRevoked) || errors.Is(res.Err, ErrUnauthorized)) {
+			if errors.Is(res.Err, ErrVerificationRequired) {
+				acc.Health = domain.AccountHealth{
+					Status:    domain.HealthNeedsVerification,
+					Reason:    res.Err.Error(),
+					UpdatedAt: now,
+				}
+			} else if !partialOnly && (errors.Is(res.Err, oauth.ErrRefreshRevoked) || errors.Is(res.Err, ErrUnauthorized)) {
 				acc.Health = domain.AccountHealth{
 					Status:    domain.HealthNeedsReauth,
 					Reason:    res.Err.Error(),
@@ -152,13 +158,13 @@ func persistRefreshResults(
 				snapCopy := *res.Snapshot
 				snapCopy.FetchError = ""
 				acc.Quota = &snapCopy
-				if acc.Health.Status == domain.HealthNeedsReauth {
+				if acc.Health.Status == domain.HealthNeedsReauth || acc.Health.Status == domain.HealthNeedsVerification {
 					acc.Health = domain.AccountHealth{
 						Status:    domain.HealthReady,
 						UpdatedAt: now,
 					}
 				}
-			} else if !snapshotsOnly && res.Err != nil {
+			} else if !partialOnly && res.Err != nil {
 				if acc.Quota != nil {
 					qCopy := *acc.Quota
 					qCopy.FetchError = res.Err.Error()

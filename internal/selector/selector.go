@@ -416,7 +416,13 @@ var (
 		"re-authenticate",
 		"reauthenticate",
 	}
-	http401Pattern = regexp.MustCompile(`(?i)(?:\b(?:http|status|code|error)\s*[:=]?\s*401\b|\b401\s+unauthorized\b)`)
+	http401Pattern                 = regexp.MustCompile(`(?i)(?:\b(?:http|status|code|error)\s*[:=]?\s*401\b|\b401\s+unauthorized\b)`)
+	verificationRequiredSubstrings = []string{
+		"verification required",
+		"verification_required",
+		"validation_required",
+		"verify your account",
+	}
 )
 
 // IsQuotaExhaustedError classifies error text from agy/CloudCode as quota exhaustion
@@ -461,6 +467,34 @@ func IsAuthExpiredError(text string) bool {
 		}
 	}
 	return false
+}
+
+// IsVerificationRequiredError classifies error text from agy/CloudCode as requiring Google account verification.
+func IsVerificationRequiredError(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	for _, sub := range verificationRequiredSubstrings {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// ClassifySwitchError classifies error text into a SwitchTrigger and optional quota retry duration.
+func ClassifySwitchError(text string) (domain.SwitchTrigger, *time.Duration) {
+	if ok, dur := IsQuotaExhaustedError(text); ok {
+		return domain.SwitchTriggerQuota, dur
+	}
+	if IsAuthExpiredError(text) {
+		return domain.SwitchTriggerAuth, nil
+	}
+	if IsVerificationRequiredError(text) {
+		return domain.SwitchTriggerVerification, nil
+	}
+	return "", nil
 }
 
 func extractRetryDuration(text string) time.Duration {
@@ -546,6 +580,23 @@ func MarkAccountNeedsReauth(acc *domain.Account, reason string, now time.Time) {
 	}
 	acc.Health = domain.AccountHealth{
 		Status:    domain.HealthNeedsReauth,
+		Reason:    strings.TrimSpace(reason),
+		UpdatedAt: now,
+	}
+}
+
+// MarkAccountNeedsVerification transitions acc to HealthNeedsVerification and clears any active cooldown deadline.
+func MarkAccountNeedsVerification(acc *domain.Account, reason string, now time.Time) {
+	if acc == nil {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	acc.Health = domain.AccountHealth{
+		Status:    domain.HealthNeedsVerification,
 		Reason:    strings.TrimSpace(reason),
 		UpdatedAt: now,
 	}

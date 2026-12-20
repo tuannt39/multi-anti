@@ -3453,3 +3453,86 @@ func TestSwitchAndNextSkipAgySubprocessWithGoogleOAuthWhenClientIDUnset(t *testi
 		t.Fatalf("agy subprocess was unexpectedly invoked during switch/next: %s", string(calledLog))
 	}
 }
+
+func TestNeedsVerificationSwitchEnableDoctorAndAccounts(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 8, 30, 0, 0, time.UTC)
+	_, st := setupCLIEnv(t)
+
+	alice := makeAccount("alice@example.com", 0.87, 0.90, "at-alice", "rt-alice", now.Add(time.Hour))
+	alice.Health = domain.AccountHealth{
+		Status:    domain.HealthNeedsVerification,
+		Reason:    "verification required: Verify your account to continue.",
+		UpdatedAt: now,
+	}
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = alice.Key
+		s.Accounts[alice.Key] = alice
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	cfg := Config{
+		Store:   st,
+		OAuth:   &stubOAuth{},
+		Fetcher: &stubFetcher{},
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+		Now:     func() time.Time { return now },
+	}
+
+	if code := Run(ctx, []string{"accounts"}, cfg); code != 0 {
+		t.Fatalf("accounts failed code=%d stderr=%s", code, stderr.String())
+	}
+	accOut := stdout.String()
+	if !strings.Contains(accOut, "needs_verification") || !strings.Contains(accOut, "87%") {
+		t.Fatalf("accounts output missing needs_verification or cached quota:\n%s", accOut)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"switch", "alice@example.com"}, cfg); code == 0 || !strings.Contains(stderr.String(), "--force") {
+		t.Fatalf("switch without --force should fail with --force hint; code=%d stderr=%q", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"switch", "alice@example.com", "--force"}, cfg); code != 0 {
+		t.Fatalf("switch --force failed code=%d stderr=%s", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	_ = Run(ctx, []string{"doctor", "--json"}, cfg)
+	var report DoctorReportView
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("parse doctor --json error = %v; raw=%s", err, stdout.String())
+	}
+	if report.Accounts.NeedsVerification != 1 {
+		t.Fatalf("doctor Accounts.NeedsVerification = %d, want 1", report.Accounts.NeedsVerification)
+	}
+	var foundCredWarn bool
+	for _, c := range report.Checks {
+		if c.Name == "credentials" && c.Status == DoctorWarn && strings.Contains(c.Detail, "needs_verification: alice@example.com") {
+			foundCredWarn = true
+		}
+	}
+	if !foundCredWarn {
+		t.Fatalf("doctor missing credentials warn for needs_verification: %+v", report.Checks)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"enable", "alice@example.com"}, cfg); code != 0 {
+		t.Fatalf("enable failed code=%d stderr=%s", code, stderr.String())
+	}
+	after, err := st.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Accounts[alice.Key].Health.Status != domain.HealthReady {
+		t.Fatalf("alice health after enable = %+v, want HealthReady", after.Accounts[alice.Key].Health)
+	}
+}

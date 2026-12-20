@@ -312,6 +312,8 @@ func formatAccountRowStatus(acc domain.Account, isActive, isNext bool, now time.
 		}
 	case domain.HealthNeedsReauth:
 		healthStr = "reauth"
+	case domain.HealthNeedsVerification:
+		healthStr = "verify"
 	case domain.HealthDisabled:
 		healthStr = "disabled"
 	default:

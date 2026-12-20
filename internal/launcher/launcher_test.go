@@ -623,6 +623,12 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Fprintln(os.Stdout, "headless auth switch success on "+acct)
+	case "headless_verification_required":
+		if acct == "acct1@example.com" {
+			fmt.Fprintln(os.Stderr, "⚠ Verification Required\nError ID: 96a1145b-5363-424a-a1ec-93c983eaac7c-9110")
+			os.Exit(1)
+		}
+		fmt.Fprintln(os.Stdout, "headless verify switch success on "+acct)
 	case "headless_signal_chain":
 		switch acct {
 		case "acct1@example.com":
@@ -826,6 +832,52 @@ func main() {
 		a1 := stAfter.Accounts[acct1.Key]
 		if a1.Health.Status != domain.HealthNeedsReauth || a1.Health.CooldownUntil != nil {
 			t.Fatalf("acct1 health = %+v, want HealthNeedsReauth", a1.Health)
+		}
+	})
+
+	t.Run("headless -p switches on verification required and marks needs_verification", func(t *testing.T) {
+		_, _, st := setupLauncherEnv(t)
+		acct1 := makeLauncherAccount("acct1@example.com", 0.90, "tok-1", "ref-1", now.Add(time.Hour))
+		acct2 := makeLauncherAccount("acct2@example.com", 0.70, "tok-2", "ref-2", now.Add(time.Hour))
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.Accounts[acct1.Key] = acct1
+			s.Accounts[acct2.Key] = acct2
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		res, err := Run(ctx, st, nil, nil, nil, RunOptions{
+			Binary:      fakeBin,
+			Args:        []string{"-p", "explain this diff"},
+			NoRefresh:   true,
+			MaxSwitches: 2,
+			Stdout:      &stdout,
+			Stderr:      &stderr,
+			ExtraEnv:    []string{"FAKE_AGY_MODE=headless_verification_required"},
+			Now:         func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if res.ExitCode != 0 || res.LastAccount != acct2.Key || len(res.Switches) != 1 || res.Switches[0].Reason != "headless verification required" {
+			t.Fatalf("unexpected RunResult: %+v", res)
+		}
+		if !strings.Contains(stdout.String(), "headless verify switch success on acct2@example.com") {
+			t.Fatalf("stdout missing success output: %q", stdout.String())
+		}
+
+		stAfter, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a1 := stAfter.Accounts[acct1.Key]
+		if a1.Health.Status != domain.HealthNeedsVerification || a1.Health.CooldownUntil != nil {
+			t.Fatalf("acct1 health = %+v, want HealthNeedsVerification", a1.Health)
+		}
+		if a1.Quota == nil || len(a1.Quota.Buckets) == 0 || a1.Quota.Buckets[0].RemainingFraction != 0.90 {
+			t.Fatalf("acct1 quota unexpectedly altered: %+v", a1.Quota)
 		}
 	})
 
@@ -1620,4 +1672,188 @@ func main() {
 	if len(lines) != 2 || !strings.HasPrefix(lines[0], "alice@example.com|") || !strings.HasPrefix(lines[1], "carol@example.com|--conversation conv-pool-fallback -i continue") {
 		t.Fatalf("unexpected invocations: %v", lines)
 	}
+}
+
+func TestPrepareLaunchRejectsExplicitNeedsVerification(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 8, 20, 0, 0, time.UTC)
+	_, _, st := setupLauncherEnv(t)
+
+	alice := makeLauncherAccount("alice@example.com", 0.90, "tok-alice", "ref-alice", now.Add(time.Hour))
+	alice.Health = domain.AccountHealth{
+		Status:    domain.HealthNeedsVerification,
+		Reason:    "verification required: Verify your account to continue.",
+		UpdatedAt: now,
+	}
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.ActiveKey = alice.Key
+		s.Accounts[alice.Key] = alice
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := PrepareLaunch(ctx, st, &stubOAuth{}, nil, nil, PrepareOptions{
+		Account:              alice.Key,
+		NoRefresh:            true,
+		FallbackOnIneligible: false,
+		Now:                  now,
+	})
+	if err == nil || !strings.Contains(err.Error(), "needs_verification") {
+		t.Fatalf("PrepareLaunch error = %v, want error containing needs_verification", err)
+	}
+}
+
+func TestRunInteractiveRelaunchVerificationRequired(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 8, 25, 0, 0, time.UTC)
+
+	bin := buildFakeAgyBinary(t, `package main
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+func main() {
+	acct := os.Getenv("MULTI_ANTI_ACCOUNT")
+	if acct == "auth@example.com" || acct == "alice@example.com" {
+		sigDir := filepath.Join(os.Getenv("MULTI_ANTI_HOME"), "signals")
+		_ = os.MkdirAll(sigDir, 0o700)
+		payload := map[string]any{
+			"conversation_id": "conv-verify-relaunch",
+			"from_key":        acct,
+			"to_key":          "bob@example.com",
+			"pool":            "gemini",
+			"reason":          "already switched to bob@example.com",
+			"trigger":         "verification",
+			"at":              time.Now().UTC().Format(time.RFC3339),
+		}
+		if os.Getenv("FAKE_LEGACY_SIGNAL") == "1" {
+			delete(payload, "trigger")
+			payload["reason"] = "verification required: switched from " + acct
+		}
+		sig, _ := json.Marshal(payload)
+		_ = os.WriteFile(filepath.Join(sigDir, "run-"+os.Getenv("MULTI_ANTI_RUN_ID")+".json"), sig, 0o600)
+		_ = os.WriteFile(filepath.Join(sigDir, "latest.json"), sig, 0o600)
+		time.Sleep(2 * time.Second)
+		os.Exit(1)
+	}
+	fmt.Fprintln(os.Stdout, "resumed after verify switch on "+acct)
+}
+`)
+
+	t.Run("typed verification trigger wins over auth in fromKey and unprefixed reason", func(t *testing.T) {
+		_, _, st := setupLauncherEnv(t)
+		authAcc := makeLauncherAccount("auth@example.com", 0.90, "tok-auth", "ref-auth", now.Add(time.Hour))
+		bob := makeLauncherAccount("bob@example.com", 0.70, "tok-bob", "ref-bob", now.Add(time.Hour))
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = authAcc.Key
+			s.Accounts[authAcc.Key] = authAcc
+			s.Accounts[bob.Key] = bob
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var fetchMu sync.Mutex
+		var authCalls int
+		fetcher := &stubFetcher{
+			fetchFn: func(_ context.Context, token string, opts quota.FetchOptions) (domain.QuotaSnapshot, error) {
+				if token == "tok-auth" {
+					fetchMu.Lock()
+					authCalls++
+					call := authCalls
+					fetchMu.Unlock()
+					if call > 1 {
+						return domain.QuotaSnapshot{}, fmt.Errorf("retrieveUserQuotaSummary %w (HTTP 403): Verify your account to continue.", quota.ErrVerificationRequired)
+					}
+					return domain.QuotaSnapshot{
+						FetchedAt: opts.Now,
+						Source:    domain.QuotaSourceSummary,
+						Tier:      domain.TierPro,
+						Buckets: []domain.QuotaBucket{
+							{GroupID: "gemini-5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: 0.90},
+						},
+					}, nil
+				}
+				return domain.QuotaSnapshot{
+					FetchedAt: opts.Now,
+					Source:    domain.QuotaSourceSummary,
+					Tier:      domain.TierPro,
+					Buckets: []domain.QuotaBucket{
+						{GroupID: "gemini-5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: 0.70},
+					},
+				}, nil
+			},
+		}
+
+		var stdout, stderr bytes.Buffer
+		res, err := Run(ctx, st, &stubOAuth{}, fetcher, nil, RunOptions{
+			Binary:             bin,
+			AutoRelaunch:       true,
+			MaxSwitches:        2,
+			SignalPollInterval: 15 * time.Millisecond,
+			SignalGraceDelay:   25 * time.Millisecond,
+			Stdin:              strings.NewReader(""),
+			Stdout:             &stdout,
+			Stderr:             &stderr,
+			Now:                func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if res.ExitCode != 0 || res.LastAccount != bob.Key || len(res.Switches) != 1 {
+			t.Fatalf("unexpected RunResult: %+v (stderr=%s)", res, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "Verification required on auth@example.com") {
+			t.Fatalf("stderr missing verification switch notice: %q", stderr.String())
+		}
+		stAfter, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stAfter.Accounts[authAcc.Key].Health.Status != domain.HealthNeedsVerification {
+			t.Fatalf("auth health = %+v, want HealthNeedsVerification preserved on relaunch", stAfter.Accounts[authAcc.Key].Health)
+		}
+	})
+
+	t.Run("legacy signal without trigger falls back to verification prefix", func(t *testing.T) {
+		_, _, st := setupLauncherEnv(t)
+		alice := makeLauncherAccount("alice@example.com", 0.90, "tok-alice", "ref-alice", now.Add(time.Hour))
+		bob := makeLauncherAccount("bob@example.com", 0.70, "tok-bob", "ref-bob", now.Add(time.Hour))
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = alice.Key
+			s.Accounts[alice.Key] = alice
+			s.Accounts[bob.Key] = bob
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		res, err := Run(ctx, st, &stubOAuth{}, nil, nil, RunOptions{
+			Binary:             bin,
+			NoRefresh:          true,
+			AutoRelaunch:       true,
+			MaxSwitches:        2,
+			SignalPollInterval: 15 * time.Millisecond,
+			SignalGraceDelay:   25 * time.Millisecond,
+			Stdin:              strings.NewReader(""),
+			Stdout:             &stdout,
+			Stderr:             &stderr,
+			ExtraEnv:           []string{"FAKE_LEGACY_SIGNAL=1"},
+			Now:                func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if res.ExitCode != 0 || res.LastAccount != bob.Key || len(res.Switches) != 1 {
+			t.Fatalf("unexpected RunResult: %+v (stderr=%s)", res, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "Verification required on alice@example.com") {
+			t.Fatalf("stderr missing legacy verification switch notice: %q", stderr.String())
+		}
+	})
 }

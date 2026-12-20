@@ -103,6 +103,12 @@ func TestAccountHealthEffectiveStatus(t *testing.T) {
 			wantSelect: false,
 		},
 		{
+			name:       "needs_verification is not selectable",
+			health:     AccountHealth{Status: HealthNeedsVerification},
+			wantStatus: HealthNeedsVerification,
+			wantSelect: false,
+		},
+		{
 			name:       "disabled is not selectable",
 			health:     AccountHealth{Status: HealthDisabled},
 			wantStatus: HealthDisabled,
@@ -124,6 +130,9 @@ func TestAccountHealthEffectiveStatus(t *testing.T) {
 			}
 			if got := tc.health.CanSelect(now); got != tc.wantSelect {
 				t.Fatalf("CanSelect() = %v, want %v", got, tc.wantSelect)
+			}
+			if tc.health.Status == HealthNeedsVerification && !tc.health.Status.IsValid() {
+				t.Fatalf("HealthNeedsVerification.IsValid() = false, want true")
 			}
 		})
 	}

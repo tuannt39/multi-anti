@@ -389,7 +389,7 @@ func TestHandleStop(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("ReadLatestSwitchSignal() = (%+v, %v, %v)", sig, ok, err)
 		}
-		if sig.ConversationID != "conv-123" || sig.FromKey != a.Key || sig.ToKey != b.Key {
+		if sig.ConversationID != "conv-123" || sig.FromKey != a.Key || sig.ToKey != b.Key || sig.Trigger != domain.SwitchTriggerQuota {
 			t.Fatalf("latest signal = %+v", sig)
 		}
 		scopedSig, ok, err := ReadSwitchSignal(paths, "conv-123")
@@ -2096,7 +2096,7 @@ func TestHandleStopAuthExpiredAndBroaderDetection(t *testing.T) {
 		}
 
 		sig, ok, err := ReadLatestSwitchSignal(paths)
-		if err != nil || !ok || sig.ToKey != b.Key || !strings.Contains(sig.Reason, "auth expired") {
+		if err != nil || !ok || sig.ToKey != b.Key || sig.Trigger != domain.SwitchTriggerAuth || !strings.Contains(sig.Reason, "auth expired") {
 			t.Fatalf("latest signal = (%+v, %v, %v)", sig, ok, err)
 		}
 	})
@@ -2170,6 +2170,219 @@ func TestHandleStopAuthExpiredAndBroaderDetection(t *testing.T) {
 		}
 		if stAfter.ActiveKey != b.Key || stAfter.Accounts[a.Key].Health.Status != domain.HealthNeedsReauth {
 			t.Fatalf("unexpected state after transcript auth stop: active=%q alice=%+v", stAfter.ActiveKey, stAfter.Accounts[a.Key].Health)
+		}
+	})
+}
+
+func TestHandleStopVerificationRequiredAndStatusLine(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 8, 15, 0, 0, time.UTC)
+
+	setupPair := func(t *testing.T) (platform.Paths, *store.FileStore, domain.Account, domain.Account) {
+		t.Helper()
+		paths, st := setupIsolatedHookEnv(t)
+		a := makeHookAccount("alice@example.com", 0.87, "tok-a", "ref-a", now.Add(time.Hour))
+		b := makeHookAccount("bob@example.com", 0.62, "tok-b", "ref-b", now.Add(time.Hour))
+		writeNativeToken(t, paths, a)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = a.Key
+			s.Accounts[a.Key] = a
+			s.Accounts[b.Key] = b
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return paths, st, a, b
+	}
+
+	t.Run("transport PermissionDenied verify account switches and preserves quota", func(t *testing.T) {
+		paths, st, a, b := setupPair(t)
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		stdin, _ := json.Marshal(HookInput{
+			ConversationID:    "conv-verify-1",
+			ModelName:         "gemini-2.5-pro",
+			TerminationReason: "ERROR",
+			Error:             "transport error (PermissionDenied, HTTP 403): Verify your account to continue.: https://accounts.google.com/v3/signin/continue?plt=SECRET_HOOK_PLT PERMISSION_DENIED (code 403): Verify your account to continue.",
+		})
+		out, err := h.HandleStop(ctx, stdin)
+		if err != nil {
+			t.Fatalf("HandleStop() error = %v", err)
+		}
+		var stopOut StopOutput
+		if err := json.Unmarshal(out, &stopOut); err != nil {
+			t.Fatal(err)
+		}
+		if stopOut.Decision != "allow" || !strings.Contains(stopOut.Reason, "bob@example.com") {
+			t.Fatalf("unexpected StopOutput: %+v", stopOut)
+		}
+		stAfter, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stAfter.ActiveKey != b.Key {
+			t.Fatalf("ActiveKey = %q, want %q", stAfter.ActiveKey, b.Key)
+		}
+		aliceAfter := stAfter.Accounts[a.Key]
+		if aliceAfter.Health.Status != domain.HealthNeedsVerification || aliceAfter.Health.CooldownUntil != nil {
+			t.Fatalf("alice health = %+v, want HealthNeedsVerification with nil CooldownUntil", aliceAfter.Health)
+		}
+		if strings.Contains(aliceAfter.Health.Reason, "SECRET_HOOK_PLT") || strings.Contains(aliceAfter.Health.Reason, "plt=") {
+			t.Fatalf("alice health reason leaked validation URL token: %q", aliceAfter.Health.Reason)
+		}
+		if aliceAfter.Quota.Buckets[0].RemainingFraction != 0.87 {
+			t.Fatalf("alice quota modified: %v, want 0.87", aliceAfter.Quota.Buckets[0].RemainingFraction)
+		}
+		sig, ok, err := ReadLatestSwitchSignal(paths)
+		if err != nil || !ok || sig.ToKey != b.Key || sig.Trigger != domain.SwitchTriggerVerification || !strings.Contains(sig.Reason, "verification required") {
+			t.Fatalf("latest signal = (%+v, %v, %v)", sig, ok, err)
+		}
+	})
+
+	t.Run("syncSkippedStopSwitch preserves verification trigger on concurrent run signal", func(t *testing.T) {
+		paths, st, a, b := setupPair(t)
+		writeNativeToken(t, paths, b)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = b.Key
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MULTI_ANTI_ACCOUNT", string(a.Key))
+		t.Setenv("MULTI_ANTI_RUN_ID", "run-concurrent-verify")
+
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		stdin, _ := json.Marshal(HookInput{
+			ConversationID:    "conv-verify-skip",
+			ModelName:         "gemini-2.5-pro",
+			TerminationReason: "ERROR",
+			Error:             "Verification Required\nError ID: 96a1145b-5363-424a-a1ec-93c983eaac7c-9116",
+		})
+		if _, err := h.HandleStop(ctx, stdin); err != nil {
+			t.Fatalf("HandleStop() error = %v", err)
+		}
+		sig, ok, err := ReadRunSwitchSignal(paths, "run-concurrent-verify")
+		if err != nil || !ok {
+			t.Fatalf("ReadRunSwitchSignal() = (%+v, %v, %v)", sig, ok, err)
+		}
+		if sig.FromKey != a.Key || sig.ToKey != b.Key || sig.Trigger != domain.SwitchTriggerVerification {
+			t.Fatalf("run signal = %+v, want from=%q to=%q trigger=verification", sig, a.Key, b.Key)
+		}
+		stAfter, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stAfter.Accounts[a.Key].Health.Status != domain.HealthNeedsVerification {
+			t.Fatalf("alice health = %+v, want HealthNeedsVerification", stAfter.Accounts[a.Key].Health)
+		}
+	})
+
+	t.Run("UI Verification Required Error ID switches cleanly", func(t *testing.T) {
+		_, st, a, b := setupPair(t)
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		stdin, _ := json.Marshal(HookInput{
+			ConversationID:    "conv-verify-ui",
+			ModelName:         "gemini-2.5-pro",
+			TerminationReason: "ERROR",
+			Error:             "⚠ Verification Required\nError ID: 96a1145b-5363-424a-a1ec-93c983eaac7c-9110",
+		})
+		if _, err := h.HandleStop(ctx, stdin); err != nil {
+			t.Fatalf("HandleStop() error = %v", err)
+		}
+		stAfter, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stAfter.ActiveKey != b.Key || stAfter.Accounts[a.Key].Health.Status != domain.HealthNeedsVerification {
+			t.Fatalf("unexpected state: active=%q alice=%+v", stAfter.ActiveKey, stAfter.Accounts[a.Key].Health)
+		}
+	})
+
+	t.Run("transcript tail fallback on PERMISSION_DENIED detects VALIDATION_REQUIRED", func(t *testing.T) {
+		_, st, a, b := setupPair(t)
+		transcriptPath := filepath.Join(t.TempDir(), "transcript.jsonl")
+		if err := os.WriteFile(transcriptPath, []byte(`{"type":"ERROR","status":"ERROR","message":"VALIDATION_REQUIRED: Verify your account to continue."}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		stdin, _ := json.Marshal(HookInput{
+			ConversationID:    "conv-verify-tail",
+			TranscriptPath:    transcriptPath,
+			ModelName:         "gemini-2.5-pro",
+			TerminationReason: "PERMISSION_DENIED",
+		})
+		if _, err := h.HandleStop(ctx, stdin); err != nil {
+			t.Fatalf("HandleStop() error = %v", err)
+		}
+		stAfter, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stAfter.ActiveKey != b.Key || stAfter.Accounts[a.Key].Health.Status != domain.HealthNeedsVerification {
+			t.Fatalf("unexpected state: active=%q alice=%+v", stAfter.ActiveKey, stAfter.Accounts[a.Key].Health)
+		}
+	})
+
+	t.Run("HTTP 403 #3501 permission denied does not switch", func(t *testing.T) {
+		_, st, a, _ := setupPair(t)
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		stdin, _ := json.Marshal(HookInput{
+			ConversationID:    "conv-3501",
+			ModelName:         "gemini-2.5-pro",
+			TerminationReason: "ERROR",
+			Error:             "HTTP 403: #3501 permission denied",
+		})
+		out, err := h.HandleStop(ctx, stdin)
+		if err != nil {
+			t.Fatalf("HandleStop() error = %v", err)
+		}
+		var stopOut StopOutput
+		if err := json.Unmarshal(out, &stopOut); err != nil {
+			t.Fatal(err)
+		}
+		if stopOut.Decision != "allow" || stopOut.Reason != "" {
+			t.Fatalf("unexpected StopOutput on #3501: %+v", stopOut)
+		}
+		stAfter, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stAfter.ActiveKey != a.Key || stAfter.Accounts[a.Key].Health.Status != domain.HealthReady {
+			t.Fatalf("unexpected state change on #3501: active=%q alice=%+v", stAfter.ActiveKey, stAfter.Accounts[a.Key].Health)
+		}
+	})
+
+	t.Run("statusline renders verify for inactive and active (verify) for active", func(t *testing.T) {
+		paths, st, a, b := setupPair(t)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			alice := s.Accounts[a.Key]
+			alice.Health = domain.AccountHealth{Status: domain.HealthNeedsVerification, Reason: "verify", UpdatedAt: now}
+			s.Accounts[a.Key] = alice
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		outActive, err := h.HandleStatusLine(ctx, []byte(`{"email":"alice@example.com"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(outActive, "active (verify)") {
+			t.Fatalf("expected active (verify) in statusline:\n%s", outActive)
+		}
+
+		writeNativeToken(t, paths, b)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = b.Key
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		outInactive, err := h.HandleStatusLine(ctx, []byte(`{"email":"bob@example.com"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(outInactive, "verify") || strings.Contains(outInactive, "active (verify)") {
+			t.Fatalf("expected inactive verify row in statusline:\n%s", outInactive)
 		}
 	})
 }

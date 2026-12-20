@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tuannt/multi-anti/internal/domain"
 	"github.com/tuannt/multi-anti/internal/oauth"
@@ -395,6 +396,224 @@ func TestCloudCodeFetcher(t *testing.T) {
 		}
 		if b := byID["gemini-argon-wtu-weekly"]; b.Pool != domain.PoolGemini || b.Window != domain.WindowWeekly || b.RemainingFraction != 1 {
 			t.Fatalf("gemini-argon-wtu-weekly = %+v, want PoolGemini", b)
+		}
+	})
+
+	t.Run("retrieveUserQuotaSummary 403 VALIDATION_REQUIRED returns ErrVerificationRequired without retry, fallback, or plt leak", func(t *testing.T) {
+		t.Parallel()
+
+		var summaryCalls atomic.Int32
+		var modelsCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v1internal:loadCodeAssist":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"cloudaicompanionProject": "proj-verify",
+					"paidTier":                map[string]any{"id": "g1-pro-tier"},
+				})
+			case "/v1internal:retrieveUserQuotaSummary":
+				summaryCalls.Add(1)
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{
+					"error": {
+						"code": 403,
+						"message": "Verify your account to continue.",
+						"status": "PERMISSION_DENIED",
+						"details": [
+							{
+								"@type": "type.googleapis.com/google.rpc.ErrorInfo",
+								"reason": "VALIDATION_REQUIRED",
+								"domain": "cloudcode-pa.googleapis.com",
+								"metadata": {
+									"validation_error_message": "Verify your account to continue.",
+									"validation_url": "https://accounts.google.com/v3/signin/continue?plt=SECRET_PLT_TOKEN"
+								}
+							}
+						]
+					}
+				}`))
+			case "/v1internal:fetchAvailableModels":
+				modelsCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"models": map[string]any{}})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		fetcher := NewCloudCodeFetcher(FetcherConfig{
+			Endpoints:  []string{srv.URL},
+			HTTPClient: srv.Client(),
+		})
+
+		_, err := fetcher.Fetch(context.Background(), "ya29.verify", FetchOptions{Now: now})
+		if !errors.Is(err, ErrVerificationRequired) {
+			t.Fatalf("Fetch() error = %v, want ErrVerificationRequired", err)
+		}
+		if summaryCalls.Load() != 1 {
+			t.Fatalf("retrieveUserQuotaSummary calls = %d, want 1 (no empty {} retry)", summaryCalls.Load())
+		}
+		if modelsCalls.Load() != 0 {
+			t.Fatalf("fetchAvailableModels calls = %d, want 0", modelsCalls.Load())
+		}
+		errMsg := err.Error()
+		if strings.Contains(errMsg, "SECRET_PLT_TOKEN") || strings.Contains(errMsg, "validation_url") {
+			t.Fatalf("error leaked sensitive validation URL details: %q", errMsg)
+		}
+	})
+
+	t.Run("loadCodeAssist 200 ineligibleTiers VALIDATION_REQUIRED returns ErrVerificationRequired without summary call", func(t *testing.T) {
+		t.Parallel()
+
+		var summaryCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v1internal:loadCodeAssist":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ineligibleTiers": []map[string]any{
+						{
+							"reasonCode":    "VALIDATION_REQUIRED",
+							"reasonMessage": "Verify your account to continue. https://accounts.google.com/v3/signin/continue?plt=SECRET_PLT_TOKEN",
+						},
+					},
+				})
+			case "/v1internal:retrieveUserQuotaSummary":
+				summaryCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"buckets": []any{}})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		fetcher := NewCloudCodeFetcher(FetcherConfig{
+			Endpoints:  []string{srv.URL},
+			HTTPClient: srv.Client(),
+		})
+
+		_, err := fetcher.Fetch(context.Background(), "ya29.verify2", FetchOptions{Now: now})
+		if !errors.Is(err, ErrVerificationRequired) {
+			t.Fatalf("Fetch() error = %v, want ErrVerificationRequired", err)
+		}
+		if summaryCalls.Load() != 0 {
+			t.Fatalf("retrieveUserQuotaSummary calls = %d, want 0", summaryCalls.Load())
+		}
+		if strings.Contains(err.Error(), "SECRET_PLT_TOKEN") {
+			t.Fatalf("error leaked sensitive URL from reasonMessage: %q", err.Error())
+		}
+	})
+
+	t.Run("loadCodeAssist unrelated ineligibleTiers does not trigger ErrVerificationRequired", func(t *testing.T) {
+		t.Parallel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v1internal:loadCodeAssist":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"cloudaicompanionProject": "proj-pro-ok",
+					"paidTier":                map[string]any{"id": "g1-pro-tier"},
+					"ineligibleTiers": []map[string]any{
+						{
+							"reasonCode":    "SUBSCRIPTION_REQUIRED",
+							"reasonMessage": "Not eligible for ultra",
+						},
+					},
+				})
+			case "/v1internal:retrieveUserQuotaSummary":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"buckets": []map[string]any{
+						{"groupId": "gemini-5h", "pool": "gemini", "remainingFraction": 0.75},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		fetcher := NewCloudCodeFetcher(FetcherConfig{Endpoints: []string{srv.URL}, HTTPClient: srv.Client()})
+		snap, err := fetcher.Fetch(context.Background(), "ya29.pro-ok", FetchOptions{Now: now})
+		if err != nil {
+			t.Fatalf("Fetch() error = %v, want nil", err)
+		}
+		if snap.Tier != domain.TierPro || len(snap.Buckets) != 1 || snap.Buckets[0].RemainingFraction != 0.75 {
+			t.Fatalf("unexpected snapshot: %+v", snap)
+		}
+	})
+
+	t.Run("retrieveUserQuotaSummary non-JSON 403 Verification Required returns ErrVerificationRequired without fallback", func(t *testing.T) {
+		t.Parallel()
+
+		for _, body := range []string{"⚠ Verification Required", "VERIFICATION_REQUIRED"} {
+			var modelsCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1internal:loadCodeAssist":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"cloudaicompanionProject": "proj-nonjson",
+						"paidTier":                map[string]any{"id": "g1-pro-tier"},
+					})
+				case "/v1internal:retrieveUserQuotaSummary":
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte(body))
+				case "/v1internal:fetchAvailableModels":
+					modelsCalls.Add(1)
+					_ = json.NewEncoder(w).Encode(map[string]any{"models": map[string]any{}})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+
+			fetcher := NewCloudCodeFetcher(FetcherConfig{Endpoints: []string{srv.URL}, HTTPClient: srv.Client()})
+			_, err := fetcher.Fetch(context.Background(), "ya29.nonjson", FetchOptions{Now: now})
+			srv.Close()
+			if !errors.Is(err, ErrVerificationRequired) {
+				t.Fatalf("body=%q Fetch() error = %v, want ErrVerificationRequired", body, err)
+			}
+			if modelsCalls.Load() != 0 {
+				t.Fatalf("body=%q fetchAvailableModels calls = %d, want 0", body, modelsCalls.Load())
+			}
+		}
+	})
+
+	t.Run("loadCodeAssist VALIDATION_REQUIRED truncates UTF-8 cleanly and strips scheme-less plt tokens", func(t *testing.T) {
+		t.Parallel()
+
+		longMsg := strings.Repeat("Xác minh tài khoản ", 15) + "plt=SECRET_TOKEN"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/v1internal:loadCodeAssist" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ineligibleTiers": []map[string]any{
+						{
+							"reasonCode":    "VALIDATION_REQUIRED",
+							"reasonMessage": longMsg,
+						},
+					},
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		fetcher := NewCloudCodeFetcher(FetcherConfig{Endpoints: []string{srv.URL}, HTTPClient: srv.Client()})
+		_, err := fetcher.Fetch(context.Background(), "ya29.utf8", FetchOptions{Now: now})
+		if !errors.Is(err, ErrVerificationRequired) {
+			t.Fatalf("Fetch() error = %v, want ErrVerificationRequired", err)
+		}
+		if !utf8.ValidString(err.Error()) {
+			t.Fatalf("error string is invalid UTF-8: %q", err.Error())
+		}
+		if strings.Contains(err.Error(), "SECRET_TOKEN") || strings.Contains(err.Error(), "plt=") {
+			t.Fatalf("error leaked scheme-less plt token: %q", err.Error())
+		}
+		if !strings.HasSuffix(err.Error(), "...") {
+			t.Fatalf("expected truncated error message ending in ..., got %q", err.Error())
 		}
 	})
 }
@@ -1617,6 +1836,215 @@ func TestRefreshAndFetchAllPerAccountLockAndPartialTimeout(t *testing.T) {
 		slowAcc := after.Accounts["slow@example.com"]
 		if slowAcc.Quota == nil || slowAcc.Quota.FetchError != "" || len(slowAcc.Quota.Buckets) != 1 || slowAcc.Quota.Buckets[0].RemainingFraction != 0.77 {
 			t.Fatalf("slow@example.com cached Quota should remain intact without cancel error: %+v", slowAcc.Quota)
+		}
+	})
+
+	t.Run("ErrVerificationRequired persists needs_verification, survives OAuth/token sync, and auto-recovers on valid snapshot", func(t *testing.T) {
+		st := newQuotaTestStore(t)
+		key := domain.AccountKey("verify@example.com")
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = key
+			s.Accounts[key] = domain.Account{
+				Key:    key,
+				Email:  string(key),
+				Health: domain.AccountHealth{Status: domain.HealthReady, UpdatedAt: now.Add(-time.Hour)},
+				Creds: domain.AccountCredentials{
+					AccessToken:  "old-at",
+					RefreshToken: "rt-verify",
+					Expiry:       now.Add(10 * time.Minute),
+				},
+				Quota: &domain.QuotaSnapshot{
+					FetchedAt: now.Add(-30 * time.Minute),
+					Source:    domain.QuotaSourceSummary,
+					Tier:      domain.TierPro,
+					Buckets: []domain.QuotaBucket{
+						{GroupID: "gemini-5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: 0.87},
+					},
+				},
+				AddedAt: now.Add(-24 * time.Hour),
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		verifyFetcher := &stubFetcher{
+			fetchFn: func(context.Context, string, FetchOptions) (domain.QuotaSnapshot, error) {
+				return domain.QuotaSnapshot{}, fmt.Errorf("retrieveUserQuotaSummary %w (HTTP 403): Verify your account to continue.", ErrVerificationRequired)
+			},
+		}
+		if _, err := RefreshAndFetchAll(ctx, st, &stubOAuthClient{}, verifyFetcher, []domain.AccountKey{key}, FetchOptions{Now: now}); err != nil {
+			t.Fatalf("RefreshAndFetchAll(verify) error = %v", err)
+		}
+
+		afterVerify, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		acc := afterVerify.Accounts[key]
+		if acc.Health.Status != domain.HealthNeedsVerification || acc.Health.CooldownUntil != nil {
+			t.Fatalf("Health = %+v, want HealthNeedsVerification", acc.Health)
+		}
+		if acc.Quota == nil || len(acc.Quota.Buckets) != 1 || acc.Quota.Buckets[0].RemainingFraction != 0.87 {
+			t.Fatalf("cached Quota unexpectedly altered: %+v", acc.Quota)
+		}
+
+		oauthClient := &stubOAuthClient{
+			refreshFn: func(_ context.Context, creds domain.AccountCredentials, _ time.Duration, ts time.Time) (domain.AccountCredentials, bool, error) {
+				creds.AccessToken = "refreshed-at"
+				creds.Expiry = ts.Add(time.Hour)
+				return creds, true, nil
+			},
+		}
+		if _, didRefresh, revoked, err := RefreshAccountToken(ctx, st, oauthClient, key, 5*time.Minute, now, RefreshForced); err != nil || !didRefresh || revoked {
+			t.Fatalf("RefreshAccountToken = (did=%v, revoked=%v, err=%v)", didRefresh, revoked, err)
+		}
+
+		fresherCreds := domain.AccountCredentials{
+			AccessToken:  "native-fresher-at",
+			RefreshToken: "rt-verify",
+			TokenType:    "Bearer",
+			Expiry:       now.Add(2 * time.Hour),
+		}
+		rawToken, err := oauth.EncodeAgyTokenFile(string(key), fresherCreds)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := platform.WriteFileAtomic(st.Paths().NativeAgyTokenPath(), rawToken, true); err != nil {
+			t.Fatal(err)
+		}
+		if changed, err := SyncNativeTokenIfFresher(ctx, st, now); err != nil || !changed {
+			t.Fatalf("SyncNativeTokenIfFresher = (%v, %v), want (true, nil)", changed, err)
+		}
+		if _, _, err := UpsertTokenFromFile(ctx, st, st.Paths().NativeAgyTokenPath(), TokenSyncOptions{SetActive: true, Now: now}); err != nil {
+			t.Fatalf("UpsertTokenFromFile error = %v", err)
+		}
+
+		afterSync, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterSync.Accounts[key].Creds.AccessToken != "native-fresher-at" {
+			t.Fatalf("AccessToken = %q, want native-fresher-at", afterSync.Accounts[key].Creds.AccessToken)
+		}
+		if afterSync.Accounts[key].Health.Status != domain.HealthNeedsVerification {
+			t.Fatalf("OAuth/token sync cleared HealthNeedsVerification: %+v", afterSync.Accounts[key].Health)
+		}
+
+		recoveredFetcher := &stubFetcher{
+			fetchFn: func(_ context.Context, _ string, opts FetchOptions) (domain.QuotaSnapshot, error) {
+				return domain.QuotaSnapshot{
+					FetchedAt: opts.Now,
+					Source:    domain.QuotaSourceSummary,
+					Tier:      domain.TierPro,
+					Buckets: []domain.QuotaBucket{
+						{GroupID: "gemini-5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: 0.85},
+					},
+				}, nil
+			},
+		}
+		if _, err := RefreshAndFetchAll(ctx, st, oauthClient, recoveredFetcher, []domain.AccountKey{key}, FetchOptions{Now: now.Add(time.Minute)}); err != nil {
+			t.Fatalf("RefreshAndFetchAll(recover) error = %v", err)
+		}
+
+		afterRecover, err := st.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterRecover.Accounts[key].Health.Status != domain.HealthReady {
+			t.Fatalf("Health after valid snapshot = %+v, want HealthReady", afterRecover.Accounts[key].Health)
+		}
+		if afterRecover.Accounts[key].Quota == nil || afterRecover.Accounts[key].Quota.Buckets[0].RemainingFraction != 0.85 {
+			t.Fatalf("recovered Quota = %+v, want 0.85", afterRecover.Accounts[key].Quota)
+		}
+	})
+
+	t.Run("persists ErrVerificationRequired when ctx expires before slow accounts finish", func(t *testing.T) {
+		st := newQuotaTestStore(t)
+		_, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.Accounts["verify-fast@example.com"] = domain.Account{
+				Key:    "verify-fast@example.com",
+				Email:  "verify-fast@example.com",
+				Health: domain.AccountHealth{Status: domain.HealthReady, UpdatedAt: now.Add(-time.Hour)},
+				Creds: domain.AccountCredentials{
+					AccessToken:  "tok-verify-fast",
+					RefreshToken: "rt-verify-fast",
+					Expiry:       now.Add(time.Hour),
+				},
+				Quota: &domain.QuotaSnapshot{
+					FetchedAt: now.Add(-20 * time.Minute),
+					Source:    domain.QuotaSourceSummary,
+					Tier:      domain.TierPro,
+					Buckets: []domain.QuotaBucket{
+						{GroupID: "gemini-5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: 0.61},
+					},
+				},
+				AddedAt: now.Add(-24 * time.Hour),
+			}
+			s.Accounts["slow-ok@example.com"] = domain.Account{
+				Key:    "slow-ok@example.com",
+				Email:  "slow-ok@example.com",
+				Health: domain.AccountHealth{Status: domain.HealthReady, UpdatedAt: now.Add(-time.Hour)},
+				Creds: domain.AccountCredentials{
+					AccessToken:  "tok-slow-ok",
+					RefreshToken: "rt-slow-ok",
+					Expiry:       now.Add(time.Hour),
+				},
+				Quota: &domain.QuotaSnapshot{
+					FetchedAt: now.Add(-20 * time.Minute),
+					Source:    domain.QuotaSourceSummary,
+					Tier:      domain.TierPro,
+					Buckets: []domain.QuotaBucket{
+						{GroupID: "gemini-5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: 0.77},
+					},
+				},
+				AddedAt: now.Add(-24 * time.Hour),
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		fastDone := make(chan struct{})
+		var once sync.Once
+		fetcher := &stubFetcher{
+			fetchFn: func(fetchCtx context.Context, token string, _ FetchOptions) (domain.QuotaSnapshot, error) {
+				if token == "tok-verify-fast" {
+					defer once.Do(func() { close(fastDone) })
+					return domain.QuotaSnapshot{}, fmt.Errorf("retrieveUserQuotaSummary %w (HTTP 403): Verify your account to continue.", ErrVerificationRequired)
+				}
+				<-fetchCtx.Done()
+				return domain.QuotaSnapshot{}, fetchCtx.Err()
+			},
+		}
+
+		runCtx, cancel := context.WithCancel(ctx)
+		go func() {
+			<-fastDone
+			time.Sleep(15 * time.Millisecond)
+			cancel()
+		}()
+
+		_, runErr := RefreshAndFetchAll(runCtx, st, &stubOAuthClient{}, fetcher, nil, FetchOptions{Now: now})
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("RefreshAndFetchAll error = %v, want context.Canceled", runErr)
+		}
+
+		after, loadErr := st.Load(ctx)
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		fastAcc := after.Accounts["verify-fast@example.com"]
+		if fastAcc.Health.Status != domain.HealthNeedsVerification {
+			t.Fatalf("verify-fast Health = %+v, want HealthNeedsVerification", fastAcc.Health)
+		}
+		if fastAcc.Quota == nil || len(fastAcc.Quota.Buckets) != 1 || fastAcc.Quota.Buckets[0].RemainingFraction != 0.61 {
+			t.Fatalf("verify-fast cached Quota altered: %+v", fastAcc.Quota)
+		}
+		slowAcc := after.Accounts["slow-ok@example.com"]
+		if slowAcc.Health.Status != domain.HealthReady || slowAcc.Quota == nil || slowAcc.Quota.FetchError != "" || slowAcc.Quota.Buckets[0].RemainingFraction != 0.77 {
+			t.Fatalf("slow-ok unexpectedly mutated on cancel: health=%+v quota=%+v", slowAcc.Health, slowAcc.Quota)
 		}
 	})
 }

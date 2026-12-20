@@ -91,6 +91,10 @@ func (a *App) switchToExplicitAccount(
 	switch eff {
 	case domain.HealthDisabled, domain.HealthNeedsReauth:
 		return a.fail(fmt.Errorf("cannot switch to %s: account is %s (%s)", key, eff, acc.Health.Reason))
+	case domain.HealthNeedsVerification:
+		if !force {
+			return a.fail(fmt.Errorf("cannot switch to %s: account requires verification (%s; complete verification and run 'multi-anti quota', or pass --force to override)", key, acc.Health.Reason))
+		}
 	case domain.HealthCooldown:
 		if !force {
 			rem := " (pass --force to override)"

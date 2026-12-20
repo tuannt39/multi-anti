@@ -337,7 +337,7 @@ func pickExplicitLaunchCandidate(
 	}
 
 	eff := acc.Health.EffectiveStatus(now)
-	if eff == domain.HealthDisabled || eff == domain.HealthNeedsReauth {
+	if eff == domain.HealthDisabled || eff == domain.HealthNeedsReauth || eff == domain.HealthNeedsVerification {
 		return domain.Account{}, domain.SwitchDecision{}, false, fmt.Errorf("account %q is %s: %s", acc.Key, eff, acc.Health.Reason)
 	}
 	return acc, domain.SwitchDecision{

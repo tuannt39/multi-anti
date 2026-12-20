@@ -206,12 +206,13 @@ type DoctorPathsView struct {
 
 // AccountsCountView summarizes account counts by health state.
 type AccountsCountView struct {
-	Total       int               `json:"total"`
-	Ready       int               `json:"ready"`
-	Cooldown    int               `json:"cooldown"`
-	NeedsReauth int               `json:"needs_reauth"`
-	Disabled    int               `json:"disabled"`
-	ActiveKey   domain.AccountKey `json:"active_key,omitempty"`
+	Total             int               `json:"total"`
+	Ready             int               `json:"ready"`
+	Cooldown          int               `json:"cooldown"`
+	NeedsReauth       int               `json:"needs_reauth"`
+	NeedsVerification int               `json:"needs_verification"`
+	Disabled          int               `json:"disabled"`
+	ActiveKey         domain.AccountKey `json:"active_key,omitempty"`
 }
 
 func buildPolicyView(p domain.SelectionPolicy) PolicyView {

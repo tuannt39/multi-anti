@@ -208,6 +208,7 @@ func checkAccountsHealth(paths platform.Paths, state domain.StoreState, now time
 	var missingRefresh []string
 	var missingAll []string
 	var needsReauth []string
+	var needsVerification []string
 
 	for _, k := range sortedAccountKeys(state.Accounts) {
 		acc := state.Accounts[k]
@@ -219,6 +220,9 @@ func checkAccountsHealth(paths platform.Paths, state domain.StoreState, now time
 		case domain.HealthNeedsReauth:
 			counts.NeedsReauth++
 			needsReauth = append(needsReauth, string(k))
+		case domain.HealthNeedsVerification:
+			counts.NeedsVerification++
+			needsVerification = append(needsVerification, string(k))
 		case domain.HealthDisabled:
 			counts.Disabled++
 		}
@@ -239,7 +243,7 @@ func checkAccountsHealth(paths platform.Paths, state domain.StoreState, now time
 	checks = append(checks, DoctorCheckView{
 		Name:    "accounts",
 		Status:  status,
-		Summary: fmt.Sprintf("%d total (%d ready, %d cooldown, %d needs_reauth, %d disabled)", counts.Total, counts.Ready, counts.Cooldown, counts.NeedsReauth, counts.Disabled),
+		Summary: fmt.Sprintf("%d total (%d ready, %d cooldown, %d needs_reauth, %d needs_verification, %d disabled)", counts.Total, counts.Ready, counts.Cooldown, counts.NeedsReauth, counts.NeedsVerification, counts.Disabled),
 	})
 
 	if len(missingAll) > 0 {
@@ -249,13 +253,16 @@ func checkAccountsHealth(paths platform.Paths, state domain.StoreState, now time
 			Summary: "accounts missing both access and refresh tokens",
 			Detail:  strings.Join(missingAll, ", "),
 		})
-	} else if len(missingRefresh) > 0 || len(needsReauth) > 0 {
+	} else if len(missingRefresh) > 0 || len(needsReauth) > 0 || len(needsVerification) > 0 {
 		var details []string
 		if len(missingRefresh) > 0 {
 			details = append(details, "missing refresh_token: "+strings.Join(missingRefresh, ", "))
 		}
 		if len(needsReauth) > 0 {
 			details = append(details, "needs_reauth: "+strings.Join(needsReauth, ", "))
+		}
+		if len(needsVerification) > 0 {
+			details = append(details, "needs_verification: "+strings.Join(needsVerification, ", "))
 		}
 		checks = append(checks, DoctorCheckView{
 			Name:    "credentials",

@@ -38,16 +38,17 @@ type AccountIdentity struct {
 type HealthStatus string
 
 const (
-	HealthReady       HealthStatus = "ready"
-	HealthCooldown    HealthStatus = "cooldown"
-	HealthNeedsReauth HealthStatus = "needs_reauth"
-	HealthDisabled    HealthStatus = "disabled"
+	HealthReady             HealthStatus = "ready"
+	HealthCooldown          HealthStatus = "cooldown"
+	HealthNeedsReauth       HealthStatus = "needs_reauth"
+	HealthNeedsVerification HealthStatus = "needs_verification"
+	HealthDisabled          HealthStatus = "disabled"
 )
 
 // IsValid reports whether s is a recognized HealthStatus value.
 func (s HealthStatus) IsValid() bool {
 	switch s {
-	case HealthReady, HealthCooldown, HealthNeedsReauth, HealthDisabled:
+	case HealthReady, HealthCooldown, HealthNeedsReauth, HealthNeedsVerification, HealthDisabled:
 		return true
 	default:
 		return false
@@ -142,14 +143,24 @@ type NativeBackupRecord struct {
 	HadFile    bool      `json:"had_file"`
 }
 
+// SwitchTrigger identifies what failure class initiated a Stop-hook or headless account switch.
+type SwitchTrigger string
+
+const (
+	SwitchTriggerQuota        SwitchTrigger = "quota"
+	SwitchTriggerAuth         SwitchTrigger = "auth"
+	SwitchTriggerVerification SwitchTrigger = "verification"
+)
+
 // HookSwitchSignal coordinates an account switch triggered by a Stop hook with the wrapper launcher.
 type HookSwitchSignal struct {
-	ConversationID string     `json:"conversation_id,omitempty"`
-	FromKey        AccountKey `json:"from_key,omitempty"`
-	ToKey          AccountKey `json:"to_key"`
-	Pool           QuotaPool  `json:"pool,omitempty"`
-	Reason         string     `json:"reason,omitempty"`
-	At             time.Time  `json:"at"`
+	ConversationID string        `json:"conversation_id,omitempty"`
+	FromKey        AccountKey    `json:"from_key,omitempty"`
+	ToKey          AccountKey    `json:"to_key"`
+	Pool           QuotaPool     `json:"pool,omitempty"`
+	Trigger        SwitchTrigger `json:"trigger,omitempty"`
+	Reason         string        `json:"reason,omitempty"`
+	At             time.Time     `json:"at"`
 }
 
 // StoreState is the root persistent state saved in state.json.
