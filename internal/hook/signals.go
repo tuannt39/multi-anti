@@ -50,13 +50,17 @@ func WriteSwitchSignal(paths platform.Paths, sig domain.HookSwitchSignal) error 
 	if err := platform.EnsurePrivateDir(paths.SignalsDir()); err != nil {
 		return fmt.Errorf("ensure signals dir %q: %w", paths.SignalsDir(), err)
 	}
+	runID := strings.TrimSpace(os.Getenv("MULTI_ANTI_RUN_ID"))
+	if strings.TrimSpace(sig.RunID) == "" && runID != "" {
+		sig.RunID = runID
+	}
 	data, err := json.MarshalIndent(sig, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal switch signal: %w", err)
 	}
 	data = append(data, '\n')
 
-	if runPath := RunSignalPath(paths, os.Getenv("MULTI_ANTI_RUN_ID")); runPath != "" {
+	if runPath := RunSignalPath(paths, runID); runPath != "" {
 		if err := platform.WriteFileAtomicNoSync(runPath, data, true); err != nil {
 			return err
 		}

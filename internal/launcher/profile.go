@@ -199,7 +199,7 @@ func refreshLaunchQuotas(
 	if opts.RefreshBudget <= 0 || parentCtx.Err() != nil {
 		return false, fmt.Errorf("refresh quotas: %w", refErr)
 	}
-	return errors.Is(refErr, context.DeadlineExceeded), nil
+	return true, nil
 }
 
 func selectLaunchCandidate(

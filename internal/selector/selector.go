@@ -515,7 +515,8 @@ var (
 		"weekly quota",
 		"daily limit",
 		"free tier limit",
-		"5-hour",
+		"5-hour quota",
+		"5-hour limit",
 		"spend-cap",
 		"prepaid-balance",
 		"insufficient_g1_credits",
@@ -525,16 +526,34 @@ var (
 		"out of credits",
 		"credits exhausted",
 		"insufficient credits",
-		"five-hour",
-		"five hour",
+		"five-hour quota",
+		"five-hour limit",
+		"five hour quota",
+		"five hour limit",
 		"5h limit",
 		"model quota",
 	}
-	http429Pattern     = regexp.MustCompile(`(?:^|[^0-9a-zA-Z_-])429(?:[^0-9a-zA-Z_-]|$)`)
-	goDurationPattern  = regexp.MustCompile(`(?i)(?:resets?\s+(?:in|after)|retry[-_\s]*(?:after|in|delay)|try\s+again\s+in|available\s+in)"?\s*[:=]?\s*"?((?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h)\s*)+)(?:[^a-zA-Z]|$)`)
-	retryAfterSecRegex = regexp.MustCompile(`(?i)retry[-_\s]*after"?\s*[:=]\s*"?(\d+)"?(?:\s|$|[,;}])`)
-	humanDurationRegex = regexp.MustCompile(`(?i)(?:resets?\s+(?:in|after)|retry[-_\s]*(?:after|in)|try\s+again\s+in|available\s+in)\s+((?:\d+\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?)(?:[\s,]+(?:and\s+)?)?)+)`)
-	humanUnitPairRegex = regexp.MustCompile(`(?i)(\d+)\s*(days?|hours?|hrs?|minutes?|mins?|seconds?|secs?)`)
+	capacityErrorSubstrings = []string{
+		"model_capacity_exhausted",
+		"exhausted your capacity",
+	}
+	contextWindowSubstrings = []string{
+		"context window",
+		"context length",
+		"context token limit",
+		"prompt token limit",
+		"input token limit",
+		"maximum context",
+		"exceeds the maximum number of tokens",
+		"max_tokens",
+	}
+	http429Pattern      = regexp.MustCompile(`(?i)(?:(?:http/\d(?:\.\d)?|\b(?:http|status|status_code|http_code|code|error|err)"?)\s*[:=(]?\s*429\b|\b429\s+(?:too\s+many\s+requests|resource_exhausted|rate[_\s-]*limit|quota)\b|^\s*429\s*$)`)
+	goDurationPattern   = regexp.MustCompile(`(?i)(?:resets?\s+(?:in|after)|retry[-_\s]*(?:after|in|delay)|try\s+again\s+in|available\s+in)"?\s*[:=]?\s*"?((?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h|d)\s*)+)(?:[^a-zA-Z]|$)`)
+	compactUnitPairRe   = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h|d)`)
+	resetTimestampRegex = regexp.MustCompile(`(?i)(?:resets?\s+at|available\s+at|quota[_\s-]*reset[_\s-]*time(?:stamp)?|reset[_\s-]*time(?:stamp)?)"?\s*[:=]?\s*"?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))`)
+	retryAfterSecRegex  = regexp.MustCompile(`(?i)retry[-_\s]*after"?\s*[:=]\s*"?(\d+)"?(?:\s|$|[,;}])`)
+	humanDurationRegex  = regexp.MustCompile(`(?i)(?:resets?\s+(?:in|after)|retry[-_\s]*(?:after|in)|try\s+again\s+in|available\s+in)\s+((?:\d+\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?)(?:[\s,]+(?:and\s+)?)?)+)`)
+	humanUnitPairRegex  = regexp.MustCompile(`(?i)(\d+)\s*(days?|hours?|hrs?|minutes?|mins?|seconds?|secs?)`)
 	authExpiredSubstrings = []string{
 		"unauthenticated",
 		"invalid_grant",
@@ -558,9 +577,39 @@ var (
 	}
 )
 
+// IsCapacityError reports whether text indicates transient server-side capacity exhaustion
+// rather than depletion of the account's personal quota buckets.
+func IsCapacityError(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	for _, sub := range capacityErrorSubstrings {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func isContextWindowError(lower string) bool {
+	for _, sub := range contextWindowSubstrings {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsQuotaExhaustedError classifies error text from agy/CloudCode as quota exhaustion
 // and extracts an optional retry/reset duration hint if present.
 func IsQuotaExhaustedError(text string) (bool, *time.Duration) {
+	return IsQuotaExhaustedErrorAt(text, time.Now().UTC())
+}
+
+// IsQuotaExhaustedErrorAt classifies error text as quota exhaustion and parses relative
+// durations or absolute RFC3339 reset timestamps relative to now.
+func IsQuotaExhaustedErrorAt(text string, now time.Time) (bool, *time.Duration) {
 	lower := strings.ToLower(strings.TrimSpace(text))
 	if lower == "" {
 		return false, nil
@@ -568,7 +617,11 @@ func IsQuotaExhaustedError(text string) (bool, *time.Duration) {
 
 	matched := http429Pattern.MatchString(lower)
 	if !matched {
+		ctxErr := isContextWindowError(lower)
 		for _, sub := range quotaExhaustedSubstrings {
+			if sub == "token limit" && ctxErr {
+				continue
+			}
 			if strings.Contains(lower, sub) {
 				matched = true
 				break
@@ -579,7 +632,7 @@ func IsQuotaExhaustedError(text string) (bool, *time.Duration) {
 		return false, nil
 	}
 
-	if d := extractRetryDuration(text); d > 0 {
+	if d := extractRetryDurationAt(text, now); d > 0 {
 		return true, &d
 	}
 	return true, nil
@@ -618,7 +671,13 @@ func IsVerificationRequiredError(text string) bool {
 
 // ClassifySwitchError classifies error text into a SwitchTrigger and optional quota retry duration.
 func ClassifySwitchError(text string) (domain.SwitchTrigger, *time.Duration) {
-	if ok, dur := IsQuotaExhaustedError(text); ok {
+	return ClassifySwitchErrorAt(text, time.Now().UTC())
+}
+
+// ClassifySwitchErrorAt classifies error text into a SwitchTrigger and optional quota retry
+// duration, resolving absolute RFC3339 reset timestamps relative to now.
+func ClassifySwitchErrorAt(text string, now time.Time) (domain.SwitchTrigger, *time.Duration) {
+	if ok, dur := IsQuotaExhaustedErrorAt(text, now); ok {
 		return domain.SwitchTriggerQuota, dur
 	}
 	if IsAuthExpiredError(text) {
@@ -630,7 +689,67 @@ func ClassifySwitchError(text string) (domain.SwitchTrigger, *time.Duration) {
 	return "", nil
 }
 
-func extractRetryDuration(text string) time.Duration {
+// ResolveQuotaCooldownDeadline returns the reset deadline for a quota cooldown or nil when
+// callers should fall back to Policy.CooldownDefault.
+func ResolveQuotaCooldownDeadline(acc domain.Account, pool domain.QuotaPool, threshold float64, retryDur *time.Duration, isCapacity bool, now time.Time) *time.Time {
+	if retryDur != nil && *retryDur > 0 {
+		t := now.Add(*retryDur).UTC()
+		return &t
+	}
+	if isCapacity || acc.Quota == nil {
+		return nil
+	}
+	rem, resetAt, ok := acc.Quota.PoolRemainingAt(pool, now)
+	if !ok || resetAt == nil || !resetAt.After(now) {
+		return nil
+	}
+	if rem <= 0 || rem < threshold {
+		t := resetAt.UTC()
+		return &t
+	}
+	return nil
+}
+
+func parseCompactDuration(raw string) (time.Duration, bool) {
+	compact := strings.Join(strings.Fields(strings.ToLower(raw)), "")
+	compact = strings.TrimRight(compact, `.,;:"')}]`)
+	if d, err := time.ParseDuration(compact); err == nil && d > 0 {
+		return d, true
+	}
+	matches := compactUnitPairRe.FindAllStringSubmatch(compact, -1)
+	if len(matches) == 0 {
+		return 0, false
+	}
+	var total time.Duration
+	for _, m := range matches {
+		if len(m) != 3 {
+			continue
+		}
+		val, err := strconv.ParseFloat(m[1], 64)
+		if err != nil || val < 0 {
+			continue
+		}
+		switch m[2] {
+		case "d":
+			total += time.Duration(val * float64(24*time.Hour))
+		case "h":
+			total += time.Duration(val * float64(time.Hour))
+		case "m":
+			total += time.Duration(val * float64(time.Minute))
+		case "s":
+			total += time.Duration(val * float64(time.Second))
+		case "ms":
+			total += time.Duration(val * float64(time.Millisecond))
+		case "us", "µs":
+			total += time.Duration(val * float64(time.Microsecond))
+		case "ns":
+			total += time.Duration(val)
+		}
+	}
+	return total, total > 0
+}
+
+func extractRetryDurationAt(text string, now time.Time) time.Duration {
 	if m := humanDurationRegex.FindStringSubmatch(text); len(m) == 2 {
 		var total time.Duration
 		for _, pair := range humanUnitPairRegex.FindAllStringSubmatch(m[1], -1) {
@@ -658,15 +777,24 @@ func extractRetryDuration(text string) time.Duration {
 		}
 	}
 	if m := goDurationPattern.FindStringSubmatch(text); len(m) == 2 {
-		compact := strings.Join(strings.Fields(strings.ToLower(m[1])), "")
-		compact = strings.TrimRight(compact, `.,;:"')}]`)
-		if d, err := time.ParseDuration(compact); err == nil && d > 0 {
+		if d, ok := parseCompactDuration(m[1]); ok {
 			return d
 		}
 	}
 	if m := retryAfterSecRegex.FindStringSubmatch(text); len(m) == 2 {
 		if sec, err := strconv.Atoi(m[1]); err == nil && sec > 0 {
 			return time.Duration(sec) * time.Second
+		}
+	}
+	if !now.IsZero() {
+		if m := resetTimestampRegex.FindStringSubmatch(text); len(m) == 2 {
+			rawTS := m[1]
+			if n := len(rawTS); n >= 5 && (rawTS[n-5] == '+' || rawTS[n-5] == '-') && rawTS[n-3] != ':' {
+				rawTS = rawTS[:n-2] + ":" + rawTS[n-2:]
+			}
+			if ts, err := time.Parse(time.RFC3339Nano, rawTS); err == nil && ts.After(now) {
+				return ts.Sub(now)
+			}
 		}
 	}
 	return 0

@@ -17,7 +17,7 @@ const nativeBackupFilename = "native-antigravity-oauth-token.bak"
 // EnsureNativeBackup captures the pre-existing native agy OAuth token file once,
 // or records HadFile=false if none existed. Subsequent calls are idempotent.
 func (s *FileStore) EnsureNativeBackup(ctx context.Context) (domain.NativeBackupRecord, error) {
-	if state, err := s.readStateLocked(ctx); err == nil && state.NativeBackup != nil {
+	if state, _, err := s.readStateRawLocked(ctx); err == nil && state.NativeBackup != nil {
 		rec := *state.NativeBackup
 		if !rec.HadFile {
 			return rec, nil
@@ -29,7 +29,7 @@ func (s *FileStore) EnsureNativeBackup(ctx context.Context) (domain.NativeBackup
 
 	var record domain.NativeBackupRecord
 	err := platform.WithFileLock(ctx, s.paths.StateLockFile(), false, func() error {
-		state, readErr := s.readStateLocked(ctx)
+		state, origRaw, readErr := s.readStateRawLocked(ctx)
 		if readErr != nil {
 			return readErr
 		}
@@ -78,7 +78,7 @@ func (s *FileStore) EnsureNativeBackup(ctx context.Context) (domain.NativeBackup
 		if err := validateState(&state); err != nil {
 			return err
 		}
-		return s.writeStateLocked(ctx, state, true)
+		return s.writeStateLocked(ctx, state, origRaw, true)
 	})
 	if err != nil {
 		return domain.NativeBackupRecord{}, err
@@ -91,7 +91,7 @@ func (s *FileStore) EnsureNativeBackup(ctx context.Context) (domain.NativeBackup
 func (s *FileStore) RestoreNativeBackup(ctx context.Context) (domain.NativeBackupRecord, error) {
 	var record domain.NativeBackupRecord
 	err := platform.WithFileLock(ctx, s.paths.StateLockFile(), false, func() error {
-		state, readErr := s.readStateLocked(ctx)
+		state, origRaw, readErr := s.readStateRawLocked(ctx)
 		if readErr != nil {
 			return readErr
 		}
@@ -107,7 +107,7 @@ func (s *FileStore) RestoreNativeBackup(ctx context.Context) (domain.NativeBacku
 			}
 			state.NativeBackup = nil
 			state.Generation++
-			if err := s.writeStateLocked(ctx, state, true); err != nil {
+			if err := s.writeStateLocked(ctx, state, origRaw, true); err != nil {
 				return err
 			}
 			record = rec
@@ -129,7 +129,7 @@ func (s *FileStore) RestoreNativeBackup(ctx context.Context) (domain.NativeBacku
 		}
 		state.NativeBackup = nil
 		state.Generation++
-		if err := s.writeStateLocked(ctx, state, true); err != nil {
+		if err := s.writeStateLocked(ctx, state, origRaw, true); err != nil {
 			return err
 		}
 		record = rec

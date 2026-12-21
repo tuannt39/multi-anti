@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"reflect"
 	"strings"
+	"sync"
 
 	"github.com/tuannt/multi-anti/internal/domain"
 	"github.com/tuannt/multi-anti/internal/platform"
@@ -88,7 +90,8 @@ func (s *FileStore) Load(ctx context.Context) (domain.StoreState, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.StoreState{}, err
 	}
-	return s.readStateLocked(ctx)
+	state, _, err := s.readStateRawLocked(ctx)
+	return state, err
 }
 
 // Update runs fn against the latest StoreState under an exclusive file lock,
@@ -104,7 +107,7 @@ func (s *FileStore) Update(ctx context.Context, fn func(*domain.StoreState) erro
 	}
 	var updated domain.StoreState
 	err := lockFn(ctx, s.paths.StateLockFile(), false, func() error {
-		state, readErr := s.readStateLocked(ctx)
+		state, origRaw, readErr := s.readStateRawLocked(ctx)
 		if readErr != nil {
 			return readErr
 		}
@@ -119,7 +122,7 @@ func (s *FileStore) Update(ctx context.Context, fn func(*domain.StoreState) erro
 		if err := validateState(&state); err != nil {
 			return err
 		}
-		if err := s.writeStateLocked(ctx, state, !isNoSyncContext(ctx)); err != nil {
+		if err := s.writeStateLocked(ctx, state, origRaw, !isNoSyncContext(ctx)); err != nil {
 			return err
 		}
 		updated = state
@@ -131,7 +134,7 @@ func (s *FileStore) Update(ctx context.Context, fn func(*domain.StoreState) erro
 	return updated, nil
 }
 
-func (s *FileStore) readStateLocked(ctx context.Context) (domain.StoreState, error) {
+func (s *FileStore) readStateRawLocked(ctx context.Context) (domain.StoreState, []byte, error) {
 	raw, err := platform.ReadFileAtomicContext(ctx, s.paths.StateFile())
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -139,28 +142,145 @@ func (s *FileStore) readStateLocked(ctx context.Context) (domain.StoreState, err
 				SchemaVersion: domain.CurrentSchemaVersion,
 				Policy:        domain.DefaultSelectionPolicy(),
 				Accounts:      make(map[domain.AccountKey]domain.Account),
-			}, nil
+			}, nil, nil
 		}
-		return domain.StoreState{}, fmt.Errorf("read state file %q: %w", s.paths.StateFile(), err)
+		return domain.StoreState{}, nil, fmt.Errorf("read state file %q: %w", s.paths.StateFile(), err)
 	}
 
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return domain.StoreState{}, fmt.Errorf("parse state file %q: empty file", s.paths.StateFile())
+		return domain.StoreState{}, nil, fmt.Errorf("parse state file %q: empty file", s.paths.StateFile())
 	}
 
 	var state domain.StoreState
 	if err := json.Unmarshal(raw, &state); err != nil {
-		return domain.StoreState{}, fmt.Errorf("parse state file %q: %w", s.paths.StateFile(), err)
+		return domain.StoreState{}, nil, fmt.Errorf("parse state file %q: %w", s.paths.StateFile(), err)
 	}
 
 	normalizeState(&state)
 	if err := validateState(&state); err != nil {
-		return domain.StoreState{}, fmt.Errorf("invalid state file %q: %w", s.paths.StateFile(), err)
+		return domain.StoreState{}, nil, fmt.Errorf("invalid state file %q: %w", s.paths.StateFile(), err)
 	}
-	return state, nil
+	return state, raw, nil
 }
 
-func (s *FileStore) writeStateLocked(ctx context.Context, state domain.StoreState, syncDisk bool) error {
+type storeKnownFields struct {
+	top     map[string]bool
+	policy  map[string]bool
+	account map[string]bool
+}
+
+var (
+	knownFieldsOnce sync.Once
+	cachedFields    storeKnownFields
+)
+
+func knownJSONFieldSets() storeKnownFields {
+	knownFieldsOnce.Do(func() {
+		cachedFields = storeKnownFields{
+			top:     structJSONFields(reflect.TypeOf(domain.StoreState{})),
+			policy:  structJSONFields(reflect.TypeOf(domain.SelectionPolicy{})),
+			account: structJSONFields(reflect.TypeOf(domain.Account{})),
+		}
+	})
+	return cachedFields
+}
+
+func structJSONFields(t reflect.Type) map[string]bool {
+	fields := make(map[string]bool, t.NumField())
+	for i := range t.NumField() {
+		tag := t.Field(i).Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" {
+			name = t.Field(i).Name
+		}
+		fields[name] = true
+	}
+	return fields
+}
+
+func mergeUnknownObjectFields(dst, orig map[string]json.RawMessage, known map[string]bool) bool {
+	changed := false
+	for k, v := range orig {
+		if !known[k] {
+			dst[k] = v
+			changed = true
+		}
+	}
+	return changed
+}
+
+func mergeUnknownStateFields(marshaled, origRaw []byte) []byte {
+	if len(origRaw) == 0 {
+		return marshaled
+	}
+	var origTop, dstTop map[string]json.RawMessage
+	if err := json.Unmarshal(origRaw, &origTop); err != nil {
+		return marshaled
+	}
+	if err := json.Unmarshal(marshaled, &dstTop); err != nil {
+		return marshaled
+	}
+	known := knownJSONFieldSets()
+	changed := mergeUnknownObjectFields(dstTop, origTop, known.top)
+
+	if origPolRaw, ok := origTop["policy"]; ok {
+		if dstPolRaw, ok := dstTop["policy"]; ok {
+			var origPol, dstPol map[string]json.RawMessage
+			if json.Unmarshal(origPolRaw, &origPol) == nil && json.Unmarshal(dstPolRaw, &dstPol) == nil {
+				if mergeUnknownObjectFields(dstPol, origPol, known.policy) {
+					if mergedPol, err := json.Marshal(dstPol); err == nil {
+						dstTop["policy"] = mergedPol
+						changed = true
+					}
+				}
+			}
+		}
+	}
+
+	if origAccsRaw, ok := origTop["accounts"]; ok {
+		if dstAccsRaw, ok := dstTop["accounts"]; ok {
+			var origAccs, dstAccs map[string]json.RawMessage
+			if json.Unmarshal(origAccsRaw, &origAccs) == nil && json.Unmarshal(dstAccsRaw, &dstAccs) == nil {
+				accsChanged := false
+				for key, origAccRaw := range origAccs {
+					dstAccRaw, exists := dstAccs[key]
+					if !exists {
+						continue
+					}
+					var origAcc, dstAcc map[string]json.RawMessage
+					if json.Unmarshal(origAccRaw, &origAcc) == nil && json.Unmarshal(dstAccRaw, &dstAcc) == nil {
+						if mergeUnknownObjectFields(dstAcc, origAcc, known.account) {
+							if mergedAcc, err := json.Marshal(dstAcc); err == nil {
+								dstAccs[key] = mergedAcc
+								accsChanged = true
+							}
+						}
+					}
+				}
+				if accsChanged {
+					if mergedAccs, err := json.Marshal(dstAccs); err == nil {
+						dstTop["accounts"] = mergedAccs
+						changed = true
+					}
+				}
+			}
+		}
+	}
+
+	if !changed {
+		return marshaled
+	}
+	merged, err := json.MarshalIndent(dstTop, "", "  ")
+	if err != nil {
+		return marshaled
+	}
+	return append(merged, '\n')
+}
+
+func (s *FileStore) writeStateLocked(ctx context.Context, state domain.StoreState, origRaw []byte, syncDisk bool) error {
 	if err := platform.EnsurePrivateDir(s.paths.DataDir()); err != nil {
 		return fmt.Errorf("ensure data dir %q: %w", s.paths.DataDir(), err)
 	}
@@ -169,6 +289,7 @@ func (s *FileStore) writeStateLocked(ctx context.Context, state domain.StoreStat
 		return fmt.Errorf("marshal state: %w", err)
 	}
 	data = append(data, '\n')
+	data = mergeUnknownStateFields(data, origRaw)
 	if syncDisk {
 		return platform.WriteFileAtomic(s.paths.StateFile(), data, true)
 	}

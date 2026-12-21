@@ -2274,3 +2274,315 @@ func main() {
 		}
 	})
 }
+
+func TestLauncherQuotaHardeningFixes(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 21, 16, 0, 0, 0, time.UTC)
+
+	t.Run("ignores and preserves foreign run_id latest.json on same FromKey", func(t *testing.T) {
+		_, paths, st := setupLauncherEnv(t)
+		alice := makeLauncherAccount("alice@example.com", 0.90, "t1", "r1", base.Add(time.Hour))
+		bob := makeLauncherAccount("bob@example.com", 0.80, "t2", "r2", base.Add(time.Hour))
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = alice.Key
+			s.Accounts[alice.Key] = alice
+			s.Accounts[bob.Key] = bob
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		foreign := domain.HookSwitchSignal{
+			ConversationID: "conv-session-1",
+			RunID:          "run-session-1",
+			FromKey:        alice.Key,
+			ToKey:          bob.Key,
+			Pool:           domain.PoolGemini,
+			Trigger:        domain.SwitchTriggerQuota,
+			Reason:         "session 1 switch",
+			At:             base,
+		}
+		if err := hook.WriteSwitchSignal(paths, foreign); err != nil {
+			t.Fatal(err)
+		}
+
+		bin := buildFakeAgyBinary(t, `package main
+func main() {}
+`)
+		res, err := Run(ctx, st, nil, nil, nil, RunOptions{
+			Binary:             bin,
+			NoRefresh:          true,
+			AutoRelaunch:       true,
+			MaxSwitches:        2,
+			SignalPollInterval: 10 * time.Millisecond,
+			SignalGraceDelay:   10 * time.Millisecond,
+			Stdin:              strings.NewReader(""),
+			Stdout:             &bytes.Buffer{},
+			Stderr:             &bytes.Buffer{},
+			Now:                func() time.Time { return base },
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if res.ExitCode != 0 || len(res.Switches) != 0 || res.LastAccount != alice.Key {
+			t.Fatalf("session 2 wrongly consumed session 1 signal: %+v", res)
+		}
+		stillThere, ok, err := hook.ReadLatestSwitchSignal(paths)
+		if err != nil || !ok || stillThere.RunID != "run-session-1" {
+			t.Fatalf("expected foreign latest.json preserved, got (%+v, %v, %v)", stillThere, ok, err)
+		}
+	})
+
+	t.Run("resets switchesUsed after sustained interactive sessions", func(t *testing.T) {
+		_, _, st := setupLauncherEnv(t)
+		alice := makeLauncherAccount("alice@example.com", 0.90, "t1", "r1", base.Add(24*time.Hour))
+		bob := makeLauncherAccount("bob@example.com", 0.80, "t2", "r2", base.Add(24*time.Hour))
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = alice.Key
+			s.Accounts[alice.Key] = alice
+			s.Accounts[bob.Key] = bob
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		bin := buildFakeAgyBinary(t, `package main
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+func main() {
+	stepFile := os.Getenv("FAKE_STEP_FILE")
+	raw, _ := os.ReadFile(stepFile)
+	step, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+	step++
+	_ = os.WriteFile(stepFile, []byte(strconv.Itoa(step)), 0o600)
+	baseUnix, _ := strconv.ParseInt(os.Getenv("FAKE_BASE_UNIX"), 10, 64)
+	_ = os.WriteFile(os.Getenv("FAKE_CLOCK_FILE"), []byte(strconv.FormatInt(baseUnix+int64(step*120), 10)), 0o600)
+	if step >= 4 {
+		fmt.Fprintln(os.Stdout, "survived-4")
+		return
+	}
+	acct := os.Getenv("MULTI_ANTI_ACCOUNT")
+	toKey := "bob@example.com"
+	if acct == "bob@example.com" {
+		toKey = "alice@example.com"
+	}
+	sigDir := filepath.Join(os.Getenv("MULTI_ANTI_HOME"), "signals")
+	_ = os.MkdirAll(sigDir, 0o700)
+	sig, _ := json.Marshal(map[string]any{
+		"conversation_id": "conv-long",
+		"run_id":          os.Getenv("MULTI_ANTI_RUN_ID"),
+		"from_key":        acct,
+		"to_key":          toKey,
+		"at":              time.Unix(baseUnix+int64(step*120), 0).UTC().Format(time.RFC3339),
+	})
+	_ = os.WriteFile(filepath.Join(sigDir, "run-"+os.Getenv("MULTI_ANTI_RUN_ID")+".json"), sig, 0o600)
+	os.Exit(1)
+}
+`)
+		tmp := t.TempDir()
+		clockFile := filepath.Join(tmp, "clock.txt")
+		stepFile := filepath.Join(tmp, "step.txt")
+		nowFn := func() time.Time {
+			raw, err := os.ReadFile(clockFile)
+			if err != nil {
+				return base
+			}
+			var sec int64
+			_, _ = fmt.Sscanf(strings.TrimSpace(string(raw)), "%d", &sec)
+			return time.Unix(sec, 0).UTC()
+		}
+		var stdout bytes.Buffer
+		res, err := Run(ctx, st, nil, nil, nil, RunOptions{
+			Binary:             bin,
+			NoRefresh:          true,
+			AutoRelaunch:       true,
+			MaxSwitches:        1,
+			SignalPollInterval: 10 * time.Millisecond,
+			SignalGraceDelay:   10 * time.Millisecond,
+			Stdin:              strings.NewReader(""),
+			Stdout:             &stdout,
+			Stderr:             &bytes.Buffer{},
+			ExtraEnv: []string{
+				"FAKE_STEP_FILE=" + stepFile,
+				"FAKE_CLOCK_FILE=" + clockFile,
+				fmt.Sprintf("FAKE_BASE_UNIX=%d", base.Unix()),
+			},
+			Now: nowFn,
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if res.ExitCode != 0 || len(res.Switches) != 3 || !strings.Contains(stdout.String(), "survived-4") {
+			t.Fatalf("expected 3 sustained switches with MaxSwitches=1, got %+v stdout=%q", res, stdout.String())
+		}
+	})
+
+	t.Run("withInteractiveResumeArgs preserves confirmed root and falls back to --continue", func(t *testing.T) {
+		gotPreserved := withInteractiveResumeArgs([]string{"--conversation", "root-1", "-i", "continue"}, "sub-2", false)
+		wantPreserved := "--conversation root-1 -i continue"
+		if strings.Join(gotPreserved, " ") != wantPreserved {
+			t.Fatalf("got %q, want %q", strings.Join(gotPreserved, " "), wantPreserved)
+		}
+		gotUpgraded := withInteractiveResumeArgs([]string{"--conversation", "sub-1", "-i", "continue"}, "root-2", true)
+		wantUpgraded := "--conversation root-2 -i continue"
+		if strings.Join(gotUpgraded, " ") != wantUpgraded {
+			t.Fatalf("got %q, want %q", strings.Join(gotUpgraded, " "), wantUpgraded)
+		}
+		gotFallback := withInteractiveResumeArgs([]string{"--effort", "high"}, "", false)
+		wantFallback := "--continue -i continue --effort high"
+		if strings.Join(gotFallback, " ") != wantFallback {
+			t.Fatalf("got %q, want %q", strings.Join(gotFallback, " "), wantFallback)
+		}
+	})
+
+	t.Run("headless -p does not misclassify line 429 in stdout as quota error", func(t *testing.T) {
+		_, _, st := setupLauncherEnv(t)
+		alice := makeLauncherAccount("alice@example.com", 0.90, "t1", "r1", base.Add(time.Hour))
+		bob := makeLauncherAccount("bob@example.com", 0.80, "t2", "r2", base.Add(time.Hour))
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.Accounts[alice.Key] = alice
+			s.Accounts[bob.Key] = bob
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		bin := buildFakeAgyBinary(t, `package main
+import (
+	"fmt"
+	"os"
+)
+func main() {
+	fmt.Fprintln(os.Stdout, "syntax error on line 429")
+	os.Exit(1)
+}
+`)
+		res, err := Run(ctx, st, nil, nil, nil, RunOptions{
+			Binary:      bin,
+			Args:        []string{"-p", "hi"},
+			NoRefresh:   true,
+			MaxSwitches: 2,
+			Stdout:      &bytes.Buffer{},
+			Stderr:      &bytes.Buffer{},
+			Now:         func() time.Time { return base },
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if res.ExitCode != 1 || len(res.Switches) != 0 {
+			t.Fatalf("unexpected retry on stdout line 429: %+v", res)
+		}
+	})
+
+	t.Run("refreshLaunchQuotas marks refreshed on bounded network error", func(t *testing.T) {
+		_, _, st := setupLauncherEnv(t)
+		alice := makeLauncherAccount("alice@example.com", 0.90, "t1", "r1", base.Add(time.Hour))
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.Accounts[alice.Key] = alice
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fetcher := &stubFetcher{
+			fetchFn: func(context.Context, string, quota.FetchOptions) (domain.QuotaSnapshot, error) {
+				return domain.QuotaSnapshot{}, errors.New("network unreachable")
+			},
+		}
+		prepared, err := PrepareLaunch(ctx, st, &stubOAuth{}, fetcher, selector.NewDefaultSelector(), PrepareOptions{
+			RefreshBudget: 2 * time.Second,
+			Now:           base,
+		})
+		if err != nil {
+			t.Fatalf("PrepareLaunch() error = %v", err)
+		}
+		envMap := envSliceToMap(prepared.Env)
+		wantTS := fmt.Sprintf("%d", base.Unix())
+		if envMap["MULTI_ANTI_REFRESHED_AT"] != wantTS {
+			t.Fatalf("MULTI_ANTI_REFRESHED_AT = %q, want %q", envMap["MULTI_ANTI_REFRESHED_AT"], wantTS)
+		}
+	})
+
+	t.Run("isHeadlessCapacityError inspects latest matching quota error line", func(t *testing.T) {
+		mixed := "warning: MODEL_CAPACITY_EXHAUSTED earlier\nRESOURCE_EXHAUSTED: Individual quota reached"
+		if isHeadlessCapacityError(mixed, base) {
+			t.Fatalf("expected latest RESOURCE_EXHAUSTED line to override earlier capacity warning")
+		}
+		if !isHeadlessCapacityError("MODEL_CAPACITY_EXHAUSTED: exhausted your capacity", base) {
+			t.Fatalf("expected pure capacity error to return true")
+		}
+	})
+
+	t.Run("signal watch does not terminate child when MaxSwitches exhausted before 1m", func(t *testing.T) {
+		_, _, st := setupLauncherEnv(t)
+		alice := makeLauncherAccount("alice@example.com", 0.90, "t1", "r1", base.Add(time.Hour))
+		bob := makeLauncherAccount("bob@example.com", 0.80, "t2", "r2", base.Add(time.Hour))
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.Accounts[alice.Key] = alice
+			s.Accounts[bob.Key] = bob
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		bin := buildFakeAgyBinary(t, `package main
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+func main() {
+	sigDir := filepath.Join(os.Getenv("MULTI_ANTI_HOME"), "signals")
+	_ = os.MkdirAll(sigDir, 0o700)
+	runID := os.Getenv("MULTI_ANTI_RUN_ID")
+	acct := os.Getenv("MULTI_ANTI_ACCOUNT")
+	toKey := "bob@example.com"
+	if acct == "bob@example.com" {
+		toKey = "alice@example.com"
+	}
+	sig, _ := json.Marshal(map[string]any{
+		"conversation_id": "conv-rapid",
+		"run_id":          runID,
+		"from_key":        acct,
+		"to_key":          toKey,
+		"at":              time.Now().UTC().Format(time.RFC3339),
+	})
+	_ = os.WriteFile(filepath.Join(sigDir, "run-"+runID+".json"), sig, 0o600)
+	if acct == "bob@example.com" {
+		time.Sleep(120 * time.Millisecond)
+		fmt.Fprintln(os.Stdout, "exited-on-own")
+		os.Exit(7)
+	}
+	os.Exit(1)
+}
+`)
+		var stdout, stderr bytes.Buffer
+		res, err := Run(ctx, st, nil, nil, nil, RunOptions{
+			Binary:             bin,
+			NoRefresh:          true,
+			AutoRelaunch:       true,
+			MaxSwitches:        1,
+			SignalPollInterval: 10 * time.Millisecond,
+			SignalGraceDelay:   10 * time.Millisecond,
+			Stdin:              strings.NewReader(""),
+			Stdout:             &stdout,
+			Stderr:             &stderr,
+			Now:                func() time.Time { return base },
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if res.ExitCode != 7 || !strings.Contains(stdout.String(), "exited-on-own") || len(res.Switches) != 1 {
+			t.Fatalf("expected bob to exit on its own with code 7 and no forced termination, got res=%+v stdout=%q stderr=%q", res, stdout.String(), stderr.String())
+		}
+		if strings.Contains(stderr.String(), "switching to") {
+			t.Fatalf("unexpected switching banner when MaxSwitches exhausted: %q", stderr.String())
+		}
+	})
+}

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -331,6 +332,70 @@ func TestLoadNormalizesLegacyGeminiArgonState(t *testing.T) {
 	for _, b := range buckets {
 		if b.Pool == "gemini-argon" || b.GroupID == "gemini-argon-wtu-weekly" {
 			t.Fatalf("legacy gemini-argon bucket survived Load(): %+v", b)
+		}
+	}
+}
+
+func TestUpdatePreservesUnknownJSONFieldsAndClearsKnownFields(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	seed := `{
+  "schema_version": 1,
+  "generation": 2,
+  "active_key": "alice@example.com",
+  "future_top_flag": {"enabled": true},
+  "policy": {
+    "mode": "highest_remaining",
+    "target_pool": "gemini",
+    "model_chain": ["gemini-pro-orchestrator-neon", "claude-opus-5-5-high"],
+    "fallback_order": "model_then_account",
+    "future_policy_opt": "keep-me",
+    "min_remaining_threshold": 0.05,
+    "cooldown_default": 300000000000,
+    "refresh_skew": 300000000000
+  },
+  "accounts": {
+    "alice@example.com": {
+      "key": "alice@example.com",
+      "email": "alice@example.com",
+      "future_account_meta": 42,
+      "health": {"status": "ready"},
+      "pool_cooldowns": {
+        "gemini": {"reason": "429", "until": "2099-01-01T00:00:00Z"}
+      },
+      "creds": {"access_token": "at", "refresh_token": "rt"}
+    }
+  }
+}`
+	if err := platform.WriteFileAtomic(s.Paths().StateFile(), []byte(seed), true); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.Update(ctx, func(st *domain.StoreState) error {
+		st.Policy.ModelChain = nil
+		st.Policy.TargetPool = ""
+		acc := st.Accounts["alice@example.com"]
+		acc.PoolCooldowns = nil
+		st.Accounts["alice@example.com"] = acc
+		return nil
+	}); err != nil {
+		t.Fatalf("Update() error = %v", err)
+	}
+
+	raw, err := os.ReadFile(s.Paths().StateFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, want := range []string{`"future_top_flag"`, `"future_policy_opt": "keep-me"`, `"future_account_meta": 42`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("expected unknown field %s preserved in state.json:\n%s", want, text)
+		}
+	}
+	for _, unwanted := range []string{`"model_chain"`, `"target_pool"`, `"pool_cooldowns"`} {
+		if strings.Contains(text, unwanted) {
+			t.Fatalf("expected cleared known field %s removed from state.json:\n%s", unwanted, text)
 		}
 	}
 }

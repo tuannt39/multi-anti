@@ -266,6 +266,8 @@ const (
 // HookSwitchSignal coordinates an account or model switch triggered by a Stop hook with the wrapper launcher.
 type HookSwitchSignal struct {
 	ConversationID string        `json:"conversation_id,omitempty"`
+	RunID          string        `json:"run_id,omitempty"`
+	RootConfirmed  bool          `json:"root_confirmed,omitempty"`
 	FromKey        AccountKey    `json:"from_key,omitempty"`
 	ToKey          AccountKey    `json:"to_key"`
 	FromModel      string        `json:"from_model,omitempty"`

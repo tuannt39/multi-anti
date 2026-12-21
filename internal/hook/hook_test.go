@@ -3642,3 +3642,280 @@ func TestHandleStopStayOnCurrentAndSessionStartStatusLinePoolCooldown(t *testing
 		}
 	})
 }
+
+func TestHandleStopQuotaHardeningEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 21, 16, 0, 0, 0, time.UTC)
+	orch := "gemini-pro-orchestrator-neon"
+	claude := "claude-opus-5-5-high"
+
+	mkDual := func(email, tok, ref string, gem5h, gemWk, p3 float64) domain.Account {
+		wkReset := now.Add(6 * 24 * time.Hour)
+		h5Reset := now.Add(5 * time.Hour)
+		acc := makeHookAccount(email, gem5h, tok, ref, now.Add(time.Hour))
+		acc.Quota.Buckets = []domain.QuotaBucket{
+			{GroupID: "gemini-5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: gem5h, ResetAt: &h5Reset},
+			{GroupID: "gemini-weekly", Pool: domain.PoolGemini, Window: domain.WindowWeekly, RemainingFraction: gemWk, ResetAt: &wkReset},
+			{GroupID: "3p-5h", Pool: domain.Pool3P, Window: domain.Window5h, RemainingFraction: p3},
+		}
+		return acc
+	}
+
+	t.Run("capacity error uses short default cooldown and keeps buckets intact", func(t *testing.T) {
+		paths, st := setupIsolatedHookEnv(t)
+		acc1 := mkDual("acc1@example.com", "t1", "r1", 1.0, 0.85, 1.0)
+		acc2 := mkDual("acc2@example.com", "t2", "r2", 0.90, 0.90, 1.0)
+		writeNativeToken(t, paths, acc1)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = acc1.Key
+			s.Policy.ModelChain = []string{orch, claude}
+			s.Policy.FallbackOrder = domain.FallbackModelThenAccount
+			s.Accounts[acc1.Key] = acc1
+			s.Accounts[acc2.Key] = acc2
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MULTI_ANTI_ACCOUNT", string(acc1.Key))
+		t.Setenv("MULTI_ANTI_MODEL", orch)
+		t.Setenv("MULTI_ANTI_RUN_ID", "run-cap")
+		t.Setenv("MULTI_ANTI_AUTO_RELAUNCH", "1")
+
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		in, _ := json.Marshal(HookInput{
+			ConversationID:    "conv-cap",
+			ModelName:         orch,
+			TerminationReason: "ERROR",
+			Error:             "MODEL_CAPACITY_EXHAUSTED: exhausted your capacity for this model",
+		})
+		if _, err := h.HandleStop(ctx, in); err != nil {
+			t.Fatalf("HandleStop() error = %v", err)
+		}
+		after, _ := st.Load(ctx)
+		a1 := after.Accounts[acc1.Key]
+		wantUntil := now.Add(domain.DefaultSelectionPolicy().CooldownDefault)
+		pc := a1.PoolCooldowns[domain.PoolGemini]
+		if pc.Until == nil || !pc.Until.Equal(wantUntil) {
+			t.Fatalf("gemini cooldown until = %v, want %v (not 6d weekly reset)", pc.Until, wantUntil)
+		}
+		if a1.Quota.Buckets[0].RemainingFraction != 1.0 || a1.Quota.Buckets[1].RemainingFraction != 0.85 {
+			t.Fatalf("capacity error wrongly zeroed buckets: %+v", a1.Quota.Buckets)
+		}
+	})
+
+	t.Run("direct agy and no-auto-relaunch skip same-account model switch", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			runID       string
+			autoRelaunch string
+		}{
+			{"direct agy", "", ""},
+			{"no auto relaunch", "run-norelaunch", "0"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				paths, st := setupIsolatedHookEnv(t)
+				acc1 := mkDual("acc1@example.com", "t1", "r1", 0.90, 0.90, 1.0)
+				acc2 := mkDual("acc2@example.com", "t2", "r2", 0.80, 0.80, 1.0)
+				writeNativeToken(t, paths, acc1)
+				if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+					s.ActiveKey = acc1.Key
+					s.Policy.ModelChain = []string{orch, claude}
+					s.Policy.FallbackOrder = domain.FallbackModelThenAccount
+					s.Accounts[acc1.Key] = acc1
+					s.Accounts[acc2.Key] = acc2
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("MULTI_ANTI_ACCOUNT", string(acc1.Key))
+				t.Setenv("MULTI_ANTI_MODEL", orch)
+				t.Setenv("MULTI_ANTI_RUN_ID", tc.runID)
+				t.Setenv("MULTI_ANTI_AUTO_RELAUNCH", tc.autoRelaunch)
+
+				h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+				in, _ := json.Marshal(HookInput{
+					ConversationID:    "conv-direct",
+					ModelName:         orch,
+					TerminationReason: "ERROR",
+					Error:             "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h.",
+				})
+				if _, err := h.HandleStop(ctx, in); err != nil {
+					t.Fatalf("HandleStop() error = %v", err)
+				}
+				after, _ := st.Load(ctx)
+				if after.ActiveKey != acc2.Key {
+					t.Fatalf("ActiveKey = %q, want %q (account switch)", after.ActiveKey, acc2.Key)
+				}
+				natID, _, ok := readNativeToken(paths)
+				if !ok || natID.Key != acc2.Key {
+					t.Fatalf("native token = (%+v, %v), want %q", natID, ok, acc2.Key)
+				}
+			})
+		}
+	})
+
+	t.Run("isolate mode enforces stopHookDedupWindow on stale conversation signal", func(t *testing.T) {
+		paths, st := setupIsolatedHookEnv(t)
+		acc1 := mkDual("acc1@example.com", "t1", "r1", 0.90, 0.90, 1.0)
+		acc2 := mkDual("acc2@example.com", "t2", "r2", 0.80, 0.80, 1.0)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = acc1.Key
+			s.Accounts[acc1.Key] = acc1
+			s.Accounts[acc2.Key] = acc2
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteSwitchSignal(paths, domain.HookSwitchSignal{
+			ConversationID: "conv-stale",
+			FromKey:        acc1.Key,
+			ToKey:          acc2.Key,
+			Pool:           domain.PoolGemini,
+			Trigger:        domain.SwitchTriggerQuota,
+			At:             now.Add(-time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MULTI_ANTI_ISOLATED", "1")
+		t.Setenv("MULTI_ANTI_ACCOUNT", string(acc1.Key))
+		t.Setenv("MULTI_ANTI_RUN_ID", "run-iso")
+
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		in, _ := json.Marshal(HookInput{
+			ConversationID:    "conv-stale",
+			ModelName:         orch,
+			TerminationReason: "ERROR",
+			Error:             "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h.",
+		})
+		out, err := h.HandleStop(ctx, in)
+		if err != nil {
+			t.Fatalf("HandleStop() error = %v", err)
+		}
+		if strings.Contains(string(out), "already switched") {
+			t.Fatalf("isolate mode wrongly reused stale signal: %s", out)
+		}
+		sig, ok, _ := ReadRunSwitchSignal(paths, "run-iso")
+		if !ok || sig.ToKey != acc2.Key || !sig.At.Equal(now) {
+			t.Fatalf("expected fresh switch signal at %v, got (%+v, %v)", now, sig, ok)
+		}
+	})
+
+	t.Run("matchReusableSignal compares pool rather than exact model name", func(t *testing.T) {
+		paths, st := setupIsolatedHookEnv(t)
+		acc1 := mkDual("acc1@example.com", "t1", "r1", 0.0, 0.0, 1.0)
+		acc2 := mkDual("acc2@example.com", "t2", "r2", 0.85, 0.85, 1.0)
+		writeNativeToken(t, paths, acc1)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = acc1.Key
+			s.Policy.ModelChain = []string{orch, claude}
+			s.Policy.FallbackOrder = domain.FallbackModelThenAccount
+			s.Accounts[acc1.Key] = acc1
+			s.Accounts[acc2.Key] = acc2
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MULTI_ANTI_ACCOUNT", string(acc1.Key))
+		t.Setenv("MULTI_ANTI_MODEL", orch)
+		t.Setenv("MULTI_ANTI_RUN_ID", "run-pool-dedup")
+		t.Setenv("MULTI_ANTI_AUTO_RELAUNCH", "1")
+		if err := WriteSwitchSignal(paths, domain.HookSwitchSignal{
+			ConversationID: "conv-pd",
+			FromKey:        acc1.Key,
+			ToKey:          acc1.Key,
+			FromModel:      orch,
+			ToModel:        claude,
+			Pool:           domain.Pool3P,
+			Trigger:        domain.SwitchTriggerQuota,
+			At:             now.Add(-2 * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		in, _ := json.Marshal(HookInput{
+			ConversationID:    "conv-pd",
+			ModelName:         "claude-sonnet-5-5-high",
+			TerminationReason: "ERROR",
+			Error:             "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h.",
+		})
+		out, err := h.HandleStop(ctx, in)
+		if err != nil {
+			t.Fatalf("HandleStop() error = %v", err)
+		}
+		if strings.Contains(string(out), "already switched") {
+			t.Fatalf("expected claude-sonnet failure in same 3p pool to advance off acc1, got %s", out)
+		}
+		sig, ok, _ := ReadRunSwitchSignal(paths, "run-pool-dedup")
+		if !ok || sig.ToKey != acc2.Key {
+			t.Fatalf("expected switch to acc2, got (%+v, %v)", sig, ok)
+		}
+	})
+
+	t.Run("detectTranscriptTailSwitchError sees error behind SYSTEM_SDK lines and stops at USER_INPUT", func(t *testing.T) {
+		tailBehindSDK := strings.Join([]string{
+			`{"source":"MODEL","type":"ERROR","status":"ERROR","error":"RESOURCE_EXHAUSTED: Resets in 30m"}`,
+			`{"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"hook notice 1"}`,
+			`{"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"hook notice 2"}`,
+		}, "\n")
+		trig, dur, _ := detectTranscriptTailSwitchError(tailBehindSDK, now)
+		if trig != domain.SwitchTriggerQuota || dur == nil || *dur != 30*time.Minute {
+			t.Fatalf("behind SDK = (%q, %v), want (quota, 30m)", trig, dur)
+		}
+
+		tailAcrossTurn := strings.Join([]string{
+			`{"source":"MODEL","type":"ERROR","status":"ERROR","error":"RESOURCE_EXHAUSTED: Resets in 30m"}`,
+			`{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"retry please"}`,
+			`{"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"hook notice"}`,
+		}, "\n")
+		if trig, _, _ := detectTranscriptTailSwitchError(tailAcrossTurn, now); trig != "" {
+			t.Fatalf("expected USER_EXPLICIT boundary to stop scan, got %q", trig)
+		}
+
+		tailAfterRecovered := strings.Join([]string{
+			`{"source":"MODEL","type":"ERROR","status":"ERROR","error":"RESOURCE_EXHAUSTED: Resets in 30m"}`,
+			`{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"recovered"}`,
+			`{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"still running"}`,
+			`{"source":"MODEL","type":"ERROR","status":"ERROR","error":"exit status 1: build failed"}`,
+		}, "\n")
+		if trig, _, _ := detectTranscriptTailSwitchError(tailAfterRecovered, now); trig != "" {
+			t.Fatalf("expected non-error MODEL steps to stop tail scan before recovered error, got %q", trig)
+		}
+	})
+
+	t.Run("same-account switch does not overwrite ActiveKey when native token moved", func(t *testing.T) {
+		paths, st := setupIsolatedHookEnv(t)
+		acc1 := mkDual("acc1@example.com", "t1", "r1", 0.90, 0.90, 1.0)
+		acc2 := mkDual("acc2@example.com", "t2", "r2", 0.80, 0.80, 1.0)
+		writeNativeToken(t, paths, acc2)
+		if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+			s.ActiveKey = acc2.Key
+			s.Policy.ModelChain = []string{orch, claude}
+			s.Policy.FallbackOrder = domain.FallbackModelThenAccount
+			s.Accounts[acc1.Key] = acc1
+			s.Accounts[acc2.Key] = acc2
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MULTI_ANTI_ACCOUNT", string(acc1.Key))
+		t.Setenv("MULTI_ANTI_MODEL", orch)
+		t.Setenv("MULTI_ANTI_RUN_ID", "run-keep-active")
+		t.Setenv("MULTI_ANTI_AUTO_RELAUNCH", "1")
+
+		h := NewHandler(HandlerConfig{Store: st, Now: func() time.Time { return now }})
+		in, _ := json.Marshal(HookInput{
+			ConversationID:    "conv-keep",
+			ModelName:         orch,
+			TerminationReason: "ERROR",
+			Error:             "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h.",
+		})
+		if _, err := h.HandleStop(ctx, in); err != nil {
+			t.Fatalf("HandleStop() error = %v", err)
+		}
+		after, _ := st.Load(ctx)
+		if after.ActiveKey != acc2.Key {
+			t.Fatalf("ActiveKey overwritten to %q, want %q", after.ActiveKey, acc2.Key)
+		}
+	})
+}

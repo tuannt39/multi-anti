@@ -108,6 +108,13 @@ func RefreshAndFetchAll(
 	return results, nil
 }
 
+func shouldAutoRecoverCooldown(until *time.Time, updatedAt time.Time, minAge time.Duration, now time.Time) bool {
+	if updatedAt.IsZero() || now.Sub(updatedAt) < minAge {
+		return false
+	}
+	return until == nil || until.Sub(updatedAt) > 6*time.Hour
+}
+
 func hasAnyPersistablePartialResult(results []AccountRefreshResult) bool {
 	for i := range results {
 		if results[i].Snapshot != nil || errors.Is(results[i].Err, ErrVerificationRequired) {
@@ -165,6 +172,38 @@ func persistRefreshResults(
 					acc.Health = domain.AccountHealth{
 						Status:    domain.HealthReady,
 						UpdatedAt: now,
+					}
+				} else {
+					minAge := s.Policy.CooldownDefault
+					if minAge <= 0 {
+						minAge = domain.DefaultSelectionPolicy().CooldownDefault
+					}
+					if len(acc.PoolCooldowns) > 0 {
+						for p, pc := range acc.PoolCooldowns {
+							if shouldAutoRecoverCooldown(pc.Until, pc.UpdatedAt, minAge, now) {
+								if rem, _, has := snapCopy.PoolRemainingAt(p, now); has && rem > 0 && rem >= s.Policy.MinRemainingThreshold {
+									delete(acc.PoolCooldowns, p)
+								}
+							}
+						}
+						if len(acc.PoolCooldowns) == 0 {
+							acc.PoolCooldowns = nil
+							if acc.Health.Status == domain.HealthCooldown {
+								acc.Health = domain.AccountHealth{
+									Status:    domain.HealthReady,
+									UpdatedAt: now,
+								}
+							}
+						} else if acc.Health.Status == domain.HealthCooldown {
+							acc.PruneExpiredPoolCooldowns(now)
+						}
+					} else if acc.Health.Status == domain.HealthCooldown && shouldAutoRecoverCooldown(acc.Health.CooldownUntil, acc.Health.UpdatedAt, minAge, now) {
+						if rem, _, has := snapCopy.PoolRemainingAt("", now); has && rem > 0 && rem >= s.Policy.MinRemainingThreshold {
+							acc.Health = domain.AccountHealth{
+								Status:    domain.HealthReady,
+								UpdatedAt: now,
+							}
+						}
 					}
 				}
 			} else if !partialOnly && res.Err != nil {

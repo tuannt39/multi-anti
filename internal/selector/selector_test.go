@@ -880,6 +880,148 @@ func TestClassifySwitchError(t *testing.T) {
 	}
 }
 
+func TestQuotaParsingTightenedAndCapacityCooldownDeadline(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 21, 16, 0, 0, 0, time.UTC)
+
+	durCases := []struct {
+		name    string
+		text    string
+		wantHit bool
+		wantDur time.Duration
+	}{
+		{
+			name:    "compact days hours minutes",
+			text:    "RESOURCE_EXHAUSTED: Individual quota reached. Resets in 2d11h5m.",
+			wantHit: true,
+			wantDur: 2*24*time.Hour + 11*time.Hour + 5*time.Minute,
+		},
+		{
+			name:    "compact days hours",
+			text:    "Weekly limit reached. Resets in 6d23h",
+			wantHit: true,
+			wantDur: 6*24*time.Hour + 23*time.Hour,
+		},
+		{
+			name:    "spaced days hours minutes",
+			text:    "Quota exceeded. Resets in 1d 2h 3m",
+			wantHit: true,
+			wantDur: 26*time.Hour + 3*time.Minute,
+		},
+		{
+			name:    "RFC3339 resets at",
+			text:    "Individual quota reached. Resets at 2026-12-22T03:54:15Z",
+			wantHit: true,
+			wantDur: 11*time.Hour + 54*time.Minute + 15*time.Second,
+		},
+		{
+			name:    "JSON quotaResetTimeStamp",
+			text:    `{"status":"RESOURCE_EXHAUSTED","quotaResetTimeStamp":"2026-12-21T18:30:00Z"}`,
+			wantHit: true,
+			wantDur: 2*time.Hour + 30*time.Minute,
+		},
+		{
+			name:    "RFC3339 offset without colon",
+			text:    "Quota exceeded. Resets at 2026-12-22T01:00:00+0700",
+			wantHit: true,
+			wantDur: 2 * time.Hour,
+		},
+		{
+			name:    "JSON code 429",
+			text:    `{"code": 429, "message": "throttled"}`,
+			wantHit: true,
+		},
+		{
+			name:    "JSON status_code 429",
+			text:    `{"status_code": 429}`,
+			wantHit: true,
+		},
+		{
+			name:    "HTTP/1.1 429",
+			text:    "HTTP/1.1 429 Too Many Requests",
+			wantHit: true,
+		},
+		{
+			name:    "HTTP/2 429",
+			text:    "HTTP/2 429",
+			wantHit: true,
+		},
+		{
+			name:    "rejects line 429",
+			text:    "syntax error on line 429",
+			wantHit: false,
+		},
+		{
+			name:    "rejects panic index 429",
+			text:    "panic: index [429] out of range",
+			wantHit: false,
+		},
+		{
+			name:    "rejects 429 bytes",
+			text:    "read 429 bytes from socket",
+			wantHit: false,
+		},
+		{
+			name:    "rejects context window token limit",
+			text:    "maximum context length exceeded (context token limit)",
+			wantHit: false,
+		},
+		{
+			name:    "rejects bare 5-hour phrase",
+			text:    "5-hour meeting reminder",
+			wantHit: false,
+		},
+	}
+
+	for _, tc := range durCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			hit, dur := IsQuotaExhaustedErrorAt(tc.text, now)
+			if hit != tc.wantHit {
+				t.Fatalf("IsQuotaExhaustedErrorAt(%q) hit = %v, want %v", tc.text, hit, tc.wantHit)
+			}
+			if tc.wantDur > 0 {
+				if dur == nil || *dur != tc.wantDur {
+					t.Fatalf("IsQuotaExhaustedErrorAt(%q) dur = %v, want %v", tc.text, dur, tc.wantDur)
+				}
+			} else if dur != nil {
+				t.Fatalf("IsQuotaExhaustedErrorAt(%q) dur = %v, want nil", tc.text, dur)
+			}
+		})
+	}
+
+	if !IsCapacityError("MODEL_CAPACITY_EXHAUSTED: exhausted your capacity") {
+		t.Fatalf("expected IsCapacityError=true for MODEL_CAPACITY_EXHAUSTED")
+	}
+	if IsCapacityError("RESOURCE_EXHAUSTED: Individual quota reached") {
+		t.Fatalf("expected IsCapacityError=false for personal quota error")
+	}
+
+	wkReset := now.Add(6 * 24 * time.Hour)
+	healthy := makeSelectorAccount("healthy@example.com", 0, domain.AccountHealth{Status: domain.HealthReady}, nil,
+		domain.QuotaBucket{Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: 1.0, ResetAt: ptrTime(now.Add(5 * time.Hour))},
+		domain.QuotaBucket{Pool: domain.PoolGemini, Window: domain.WindowWeekly, RemainingFraction: 0.85, ResetAt: &wkReset},
+	)
+	if got := ResolveQuotaCooldownDeadline(healthy, domain.PoolGemini, 0.05, nil, true, now); got != nil {
+		t.Fatalf("capacity error should return nil deadline, got %v", got)
+	}
+	if got := ResolveQuotaCooldownDeadline(healthy, domain.PoolGemini, 0.05, nil, false, now); got != nil {
+		t.Fatalf("429 without retryDur on healthy quota should return nil deadline, got %v", got)
+	}
+
+	lowReset := now.Add(45 * time.Minute)
+	depleted := makeSelectorAccount("low@example.com", 0, domain.AccountHealth{Status: domain.HealthReady}, nil,
+		domain.QuotaBucket{Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: 0.01, ResetAt: &lowReset},
+	)
+	if got := ResolveQuotaCooldownDeadline(depleted, domain.PoolGemini, 0.05, nil, false, now); got == nil || !got.Equal(lowReset) {
+		t.Fatalf("depleted quota without retryDur = %v, want %v", got, lowReset)
+	}
+}
+
+func ptrTime(t time.Time) *time.Time {
+	return &t
+}
+
 func TestEvaluateModelChainFallback(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 20, 16, 30, 0, 0, time.UTC)

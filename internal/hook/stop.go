@@ -38,15 +38,15 @@ func (h *Handler) HandleStop(ctx context.Context, stdin []byte) ([]byte, error) 
 		return marshalStopAllow("")
 	}
 
-	trigger, retryDur, errSnippet := detectStopSwitchError(input)
+	now := h.currentTime()
+	trigger, retryDur, errSnippet := detectStopSwitchError(input, now)
 	if trigger == "" || h.store == nil {
 		if h.store != nil {
-			_ = RefreshStatusLineCache(ctx, h.store, h.selector, h.currentTime())
+			_ = RefreshStatusLineCache(ctx, h.store, h.selector, now)
 		}
 		return marshalStopAllow("")
 	}
 
-	now := h.currentTime()
 	paths := h.store.Paths()
 	stopCtx := store.WithNoSync(ctx)
 	state, err := h.store.Load(stopCtx)
@@ -59,11 +59,15 @@ func (h *Handler) HandleStop(ctx context.Context, stdin []byte) ([]byte, error) 
 	currentModel := resolveStopCurrentModel(input.ModelName)
 	failingModel := resolveFailingModel(input.ModelName, currentModel)
 	modelChain, fallbackOrder := resolveStopModelChain(state.Policy)
+	if !canStopHookRelaunchModel() {
+		modelChain = nil
+		fallbackOrder = ""
+	}
 	nativeID, nativeCreds, hasNative := readNativeToken(paths)
 	tokenKey := nativeID.Key
 	rootConvID, confirmedRoot := resolveRootConversation(input.ConversationID, input.TranscriptPath)
 
-	if msg, alreadyAcc, alreadyModel, skip := h.detectAlreadySwitched(paths, state, input, rootConvID, launchedKey, launchedModel, tokenKey, now); skip {
+	if msg, alreadyAcc, alreadyModel, skip := h.detectAlreadySwitched(paths, state, input, rootConvID, launchedKey, launchedModel, failingModel, tokenKey, now); skip {
 		h.syncSkippedStopSwitch(stopCtx, paths, state, input, rootConvID, confirmedRoot, launchedKey, launchedModel, failingModel, alreadyAcc, alreadyModel, trigger, retryDur, errSnippet, now)
 		return marshalStopAllow(msg)
 	}
@@ -166,7 +170,9 @@ func (h *Handler) HandleStop(ctx context.Context, stdin []byte) ([]byte, error) 
 		}
 		target.LastUsedAt = &usedAt
 		s.Accounts[targetAcc.Key] = target
-		s.ActiveKey = targetAcc.Key
+		if targetAcc.Key != currentKey || os.Getenv("MULTI_ANTI_ISOLATED") == "1" || !hasNative || tokenKey == targetAcc.Key {
+			s.ActiveKey = targetAcc.Key
+		}
 		s.LastSwitch = &domain.SwitchAuditEntry{
 			At:        now,
 			Outcome:   domain.OutcomeSwitched,
@@ -240,6 +246,13 @@ func (h *Handler) HandleStop(ctx context.Context, stdin []byte) ([]byte, error) 
 		displayAccount(curAcc), displayAccount(targetAcc), signalReason))
 }
 
+func canStopHookRelaunchModel() bool {
+	if raw := strings.TrimSpace(os.Getenv("MULTI_ANTI_AUTO_RELAUNCH")); raw != "" {
+		return raw == "1" || strings.EqualFold(raw, "true")
+	}
+	return strings.TrimSpace(os.Getenv("MULTI_ANTI_RUN_ID")) != ""
+}
+
 func resolveStopModelChain(policy domain.SelectionPolicy) ([]string, domain.FallbackOrder) {
 	rawChain := strings.TrimSpace(os.Getenv("MULTI_ANTI_MODEL_CHAIN"))
 	if strings.EqualFold(rawChain, "none") {
@@ -273,9 +286,9 @@ func resolveFailingModel(inputModel, currentModel string) string {
 func (h *Handler) matchReusableSignal(
 	state domain.StoreState,
 	sig domain.HookSwitchSignal,
-	input HookInput,
 	launchedKey domain.AccountKey,
 	launchedModel string,
+	failingModel string,
 	now time.Time,
 ) (string, domain.Account, string, bool) {
 	if !IsEffectiveSwitchSignal(sig, launchedKey, launchedModel) {
@@ -283,10 +296,17 @@ func (h *Handler) matchReusableSignal(
 	}
 	targetModel := strings.TrimSpace(sig.ToModel)
 	if targetModel == "" {
-		targetModel = input.ModelName
+		targetModel = failingModel
 	}
-	if sig.ToKey == launchedKey && targetModel != "" && strings.EqualFold(strings.TrimSpace(input.ModelName), targetModel) {
-		return "", domain.Account{}, "", false
+	if sig.ToKey == launchedKey && targetModel != "" && failingModel != "" {
+		if strings.EqualFold(failingModel, targetModel) {
+			return "", domain.Account{}, "", false
+		}
+		targetPool := state.ResolveTargetPool("", targetModel)
+		if (targetPool == domain.PoolGemini || targetPool == domain.Pool3P) &&
+			state.ResolveTargetPool("", failingModel) == targetPool {
+			return "", domain.Account{}, "", false
+		}
 	}
 	tokAcc, exists := h.canReuseSwitchedTarget(state, sig.ToKey, targetModel, now)
 	if !exists {
@@ -305,6 +325,7 @@ func (h *Handler) detectAlreadySwitched(
 	rootConvID string,
 	launchedKey domain.AccountKey,
 	launchedModel string,
+	failingModel string,
 	tokenKey domain.AccountKey,
 	now time.Time,
 ) (string, domain.Account, string, bool) {
@@ -312,20 +333,20 @@ func (h *Handler) detectAlreadySwitched(
 	if runID := strings.TrimSpace(os.Getenv("MULTI_ANTI_RUN_ID")); runID != "" {
 		if sig, ok, _ := ReadRunSwitchSignal(paths, runID); ok &&
 			!sig.At.IsZero() && now.Sub(sig.At) >= 0 && now.Sub(sig.At) <= stopHookDedupWindow {
-			if msg, tokAcc, toModel, matched := h.matchReusableSignal(state, sig, input, launchedKey, launchedModel, now); matched {
+			if msg, tokAcc, toModel, matched := h.matchReusableSignal(state, sig, launchedKey, launchedModel, failingModel, now); matched {
 				return msg, tokAcc, toModel, true
 			}
 		}
 	}
 
 	if !isolated && launchedKey != "" && tokenKey != "" && tokenKey != launchedKey {
-		if tokAcc, ok := h.canReuseSwitchedTarget(state, tokenKey, input.ModelName, now); ok {
+		if tokAcc, ok := h.canReuseSwitchedTarget(state, tokenKey, failingModel, now); ok {
 			return fmt.Sprintf("multi-anti: already switched to %s", displayAccount(tokAcc)), tokAcc, "", true
 		}
 	}
 
 	if !isolated && tokenKey != "" && state.ActiveKey != "" && tokenKey != state.ActiveKey {
-		if tokAcc, ok := h.canReuseSwitchedTarget(state, tokenKey, input.ModelName, now); ok {
+		if tokAcc, ok := h.canReuseSwitchedTarget(state, tokenKey, failingModel, now); ok {
 			return fmt.Sprintf("multi-anti: already switched to %s", displayAccount(tokAcc)), tokAcc, "", true
 		}
 	}
@@ -339,8 +360,8 @@ func (h *Handler) detectAlreadySwitched(
 	}
 	for _, cid := range cids {
 		if sig, ok, _ := ReadSwitchSignal(paths, cid); ok {
-			if isolated || (tokenKey == sig.ToKey && !sig.At.IsZero() && now.Sub(sig.At) >= 0 && now.Sub(sig.At) <= stopHookDedupWindow) {
-				if msg, tokAcc, toModel, matched := h.matchReusableSignal(state, sig, input, launchedKey, launchedModel, now); matched {
+			if !sig.At.IsZero() && now.Sub(sig.At) >= 0 && now.Sub(sig.At) <= stopHookDedupWindow && (isolated || tokenKey == sig.ToKey) {
+				if msg, tokAcc, toModel, matched := h.matchReusableSignal(state, sig, launchedKey, launchedModel, failingModel, now); matched {
 					return msg, tokAcc, toModel, true
 				}
 			}
@@ -383,16 +404,19 @@ func markFailingAccountOnStop(acc *domain.Account, policy domain.SelectionPolicy
 	case domain.SwitchTriggerVerification:
 		selector.MarkAccountNeedsVerification(acc, formatVerificationReason(errSnippet), now)
 	default:
-		markAccountQuotaCooldown(acc, policy, modelName, retryDur, formatCooldownReason(errSnippet), now)
+		markAccountQuotaCooldown(acc, policy, modelName, retryDur, errSnippet, formatCooldownReason(errSnippet), now)
 	}
 }
 
-func markAccountQuotaCooldown(acc *domain.Account, policy domain.SelectionPolicy, modelName string, retryDur *time.Duration, cooldownReason string, now time.Time) {
+func markAccountQuotaCooldown(acc *domain.Account, policy domain.SelectionPolicy, modelName string, retryDur *time.Duration, errSnippet string, cooldownReason string, now time.Time) {
 	pool := acc.ResolveTargetPool(policy.TargetPool, modelName)
-	resetAt := resolveCooldownDeadline(*acc, pool, retryDur, now)
+	isCap := selector.IsCapacityError(errSnippet)
+	resetAt := selector.ResolveQuotaCooldownDeadline(*acc, pool, policy.MinRemainingThreshold, retryDur, isCap, now)
 	selector.MarkAccountPoolCooldown(acc, pool, resetAt, cooldownReason, policy.CooldownDefault, now)
-	_, poolUntil := acc.EffectiveHealthForPool(pool, now)
-	selector.MarkPoolExhausted(acc, pool, poolUntil)
+	if !isCap {
+		_, poolUntil := acc.EffectiveHealthForPool(pool, now)
+		selector.MarkPoolExhausted(acc, pool, poolUntil)
+	}
 }
 
 func (h *Handler) syncSkippedStopSwitch(
@@ -557,12 +581,12 @@ func isStopErrorReason(reason string) bool {
 	return false
 }
 
-func detectStopSwitchError(input HookInput) (domain.SwitchTrigger, *time.Duration, string) {
+func detectStopSwitchError(input HookInput, now time.Time) (domain.SwitchTrigger, *time.Duration, string) {
 	if errText := strings.TrimSpace(input.Error); errText != "" {
-		if trigger, dur := selector.ClassifySwitchError(errText); trigger != "" {
+		if trigger, dur := selector.ClassifySwitchErrorAt(errText, now); trigger != "" {
 			if trigger == domain.SwitchTriggerQuota && dur == nil && strings.TrimSpace(input.TranscriptPath) != "" {
 				if tail := readFileTail(input.TranscriptPath, transcriptTailBytes); tail != "" {
-					if tailTrigger, tailDur, _ := detectTranscriptTailSwitchError(tail); tailTrigger == domain.SwitchTriggerQuota && tailDur != nil {
+					if tailTrigger, tailDur, _ := detectTranscriptTailSwitchError(tail, now); tailTrigger == domain.SwitchTriggerQuota && tailDur != nil {
 						dur = tailDur
 					}
 				}
@@ -573,10 +597,10 @@ func detectStopSwitchError(input HookInput) (domain.SwitchTrigger, *time.Duratio
 
 	termReason := strings.TrimSpace(input.TerminationReason)
 	if termReason != "" {
-		if trigger, dur := selector.ClassifySwitchError(termReason); trigger != "" {
+		if trigger, dur := selector.ClassifySwitchErrorAt(termReason, now); trigger != "" {
 			if trigger == domain.SwitchTriggerQuota && dur == nil && strings.TrimSpace(input.TranscriptPath) != "" {
 				if tail := readFileTail(input.TranscriptPath, transcriptTailBytes); tail != "" {
-					if tailTrigger, tailDur, _ := detectTranscriptTailSwitchError(tail); tailTrigger == domain.SwitchTriggerQuota && tailDur != nil {
+					if tailTrigger, tailDur, _ := detectTranscriptTailSwitchError(tail, now); tailTrigger == domain.SwitchTriggerQuota && tailDur != nil {
 						dur = tailDur
 					}
 				}
@@ -587,7 +611,7 @@ func detectStopSwitchError(input HookInput) (domain.SwitchTrigger, *time.Duratio
 
 	if (isStopErrorReason(termReason) || strings.TrimSpace(input.Error) != "") && strings.TrimSpace(input.TranscriptPath) != "" {
 		if tail := readFileTail(input.TranscriptPath, transcriptTailBytes); tail != "" {
-			if trigger, dur, lineSnippet := detectTranscriptTailSwitchError(tail); trigger != "" {
+			if trigger, dur, lineSnippet := detectTranscriptTailSwitchError(tail, now); trigger != "" {
 				return trigger, dur, lineSnippet
 			}
 		}
@@ -595,7 +619,7 @@ func detectStopSwitchError(input HookInput) (domain.SwitchTrigger, *time.Duratio
 	return "", nil, ""
 }
 
-func detectTranscriptTailSwitchError(tail string) (domain.SwitchTrigger, *time.Duration, string) {
+func detectTranscriptTailSwitchError(tail string, now time.Time) (domain.SwitchTrigger, *time.Duration, string) {
 	rawLines := strings.Split(tail, "\n")
 	checked := 0
 	for i := len(rawLines) - 1; i >= 0 && checked < 5; i-- {
@@ -607,6 +631,7 @@ func detectTranscriptTailSwitchError(tail string) (domain.SwitchTrigger, *time.D
 
 		if strings.HasPrefix(line, "{") {
 			var step struct {
+				Source  string `json:"source"`
 				Type    string `json:"type"`
 				Status  string `json:"status"`
 				Error   string `json:"error"`
@@ -614,10 +639,18 @@ func detectTranscriptTailSwitchError(tail string) (domain.SwitchTrigger, *time.D
 				Content string `json:"content"`
 			}
 			if err := json.Unmarshal([]byte(line), &step); err == nil {
+				if strings.EqualFold(strings.TrimSpace(step.Source), "USER_EXPLICIT") ||
+					strings.EqualFold(strings.TrimSpace(step.Type), "USER_INPUT") {
+					break
+				}
 				isErrorStep := strings.TrimSpace(step.Error) != "" ||
 					strings.EqualFold(strings.TrimSpace(step.Status), "ERROR") ||
 					strings.Contains(strings.ToUpper(strings.TrimSpace(step.Type)), "ERROR")
 				if !isErrorStep {
+					src := strings.ToUpper(strings.TrimSpace(step.Source))
+					if src == "SYSTEM_SDK" || src == "SYSTEM" {
+						continue
+					}
 					if checked > 1 {
 						break
 					}
@@ -628,7 +661,7 @@ func detectTranscriptTailSwitchError(tail string) (domain.SwitchTrigger, *time.D
 					if c == "" {
 						continue
 					}
-					if trigger, dur := selector.ClassifySwitchError(c); trigger != "" {
+					if trigger, dur := selector.ClassifySwitchErrorAt(c, now); trigger != "" {
 						return trigger, dur, c
 					}
 				}
@@ -636,7 +669,7 @@ func detectTranscriptTailSwitchError(tail string) (domain.SwitchTrigger, *time.D
 			}
 		}
 
-		if trigger, dur := selector.ClassifySwitchError(line); trigger != "" {
+		if trigger, dur := selector.ClassifySwitchErrorAt(line, now); trigger != "" {
 			return trigger, dur, line
 		}
 	}
@@ -703,20 +736,6 @@ func mergeFresherNativeTokenForAccount(acc *domain.Account, nativeID domain.Acco
 	acc.Creds = acc.Creds.MergePreserving(nativeCreds)
 }
 
-func resolveCooldownDeadline(acc domain.Account, pool domain.QuotaPool, retryDur *time.Duration, now time.Time) *time.Time {
-	if retryDur != nil && *retryDur > 0 {
-		t := now.Add(*retryDur).UTC()
-		return &t
-	}
-	if acc.Quota != nil {
-		if _, resetAt, ok := acc.Quota.PoolRemainingAt(pool, now); ok && resetAt != nil && resetAt.After(now) {
-			t := resetAt.UTC()
-			return &t
-		}
-	}
-	return nil
-}
-
 func formatStopReason(prefix, fallback, errText string) string {
 	cleaned := sanitizeSingleLine(errText)
 	if cleaned == "" {
@@ -763,6 +782,7 @@ func marshalStopAllow(reason string) ([]byte, error) {
 var subagentSenderPattern = regexp.MustCompile(`\bsender=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b`)
 
 func writeStopSwitchSignal(paths platform.Paths, sig domain.HookSwitchSignal, confirmedRoot bool) {
+	sig.RootConfirmed = confirmedRoot
 	var replacedConvID string
 	if runID := strings.TrimSpace(os.Getenv("MULTI_ANTI_RUN_ID")); runID != "" {
 		if existing, ok, _ := ReadRunSwitchSignal(paths, runID); ok &&
@@ -777,6 +797,7 @@ func writeStopSwitchSignal(paths platform.Paths, sig domain.HookSwitchSignal, co
 			}
 			if !confirmedRoot && existingCID != "" && existingCID != incomingCID {
 				sig.ConversationID = existingCID
+				sig.RootConfirmed = existing.RootConfirmed
 			} else if existingCID != incomingCID && confirmedRoot {
 				replacedConvID = existingCID
 			}

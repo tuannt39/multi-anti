@@ -2095,3 +2095,91 @@ func TestRefreshAccountTokenClearsPoolCooldownsOnRevoked(t *testing.T) {
 		t.Fatalf("expected HealthNeedsReauth and empty PoolCooldowns, got health=%+v pcs=%+v", acc.Health, acc.PoolCooldowns)
 	}
 }
+
+func TestRefreshAndFetchAllAutoRecoversHealthyCooldownAfterMinAge(t *testing.T) {
+	st := newQuotaTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 21, 16, 0, 0, 0, time.UTC)
+	farUntil := now.Add(6 * 24 * time.Hour)
+	shortExplicitUntil := now.Add(2 * time.Hour)
+	oldUpdate := now.Add(-10 * time.Minute)
+	freshUpdate := now.Add(-1 * time.Minute)
+
+	if _, err := st.Update(ctx, func(s *domain.StoreState) error {
+		s.Accounts["stale-pool@example.com"] = domain.Account{
+			Key:    "stale-pool@example.com",
+			Email:  "stale-pool@example.com",
+			Health: domain.AccountHealth{Status: domain.HealthCooldown, CooldownUntil: &farUntil, UpdatedAt: oldUpdate},
+			PoolCooldowns: map[domain.QuotaPool]domain.PoolCooldown{
+				domain.PoolGemini: {Reason: "capacity", Until: &farUntil, UpdatedAt: oldUpdate},
+			},
+			Creds:   domain.AccountCredentials{AccessToken: "at-1", RefreshToken: "rt-1", Expiry: now.Add(time.Hour)},
+			AddedAt: now.Add(-24 * time.Hour),
+		}
+		s.Accounts["stale-legacy@example.com"] = domain.Account{
+			Key:     "stale-legacy@example.com",
+			Email:   "stale-legacy@example.com",
+			Health:  domain.AccountHealth{Status: domain.HealthCooldown, CooldownUntil: &farUntil, UpdatedAt: oldUpdate},
+			Creds:   domain.AccountCredentials{AccessToken: "at-2", RefreshToken: "rt-2", Expiry: now.Add(time.Hour)},
+			AddedAt: now.Add(-24 * time.Hour),
+		}
+		s.Accounts["fresh-pool@example.com"] = domain.Account{
+			Key:    "fresh-pool@example.com",
+			Email:  "fresh-pool@example.com",
+			Health: domain.AccountHealth{Status: domain.HealthCooldown, CooldownUntil: &farUntil, UpdatedAt: freshUpdate},
+			PoolCooldowns: map[domain.QuotaPool]domain.PoolCooldown{
+				domain.PoolGemini: {Reason: "429", Until: &farUntil, UpdatedAt: freshUpdate},
+			},
+			Creds:   domain.AccountCredentials{AccessToken: "at-3", RefreshToken: "rt-3", Expiry: now.Add(time.Hour)},
+			AddedAt: now.Add(-24 * time.Hour),
+		}
+		s.Accounts["explicit-short@example.com"] = domain.Account{
+			Key:    "explicit-short@example.com",
+			Email:  "explicit-short@example.com",
+			Health: domain.AccountHealth{Status: domain.HealthCooldown, CooldownUntil: &shortExplicitUntil, UpdatedAt: oldUpdate},
+			PoolCooldowns: map[domain.QuotaPool]domain.PoolCooldown{
+				domain.PoolGemini: {Reason: "429", Until: &shortExplicitUntil, UpdatedAt: oldUpdate},
+			},
+			Creds:   domain.AccountCredentials{AccessToken: "at-4", RefreshToken: "rt-4", Expiry: now.Add(time.Hour)},
+			AddedAt: now.Add(-24 * time.Hour),
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fetcher := &stubFetcher{
+		fetchFn: func(_ context.Context, _ string, opts FetchOptions) (domain.QuotaSnapshot, error) {
+			return domain.QuotaSnapshot{
+				FetchedAt: opts.Now,
+				Source:    domain.QuotaSourceSummary,
+				Tier:      domain.TierPro,
+				Buckets: []domain.QuotaBucket{
+					{GroupID: "gemini-5h", Pool: domain.PoolGemini, Window: domain.Window5h, RemainingFraction: 1.0},
+					{GroupID: "gemini-weekly", Pool: domain.PoolGemini, Window: domain.WindowWeekly, RemainingFraction: 0.85},
+					{GroupID: "3p-5h", Pool: domain.Pool3P, Window: domain.Window5h, RemainingFraction: 1.0},
+				},
+			}, nil
+		},
+	}
+
+	if _, err := RefreshAndFetchAll(ctx, st, &stubOAuthClient{}, fetcher, nil, FetchOptions{Now: now}); err != nil {
+		t.Fatalf("RefreshAndFetchAll() error = %v", err)
+	}
+	after, err := st.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := after.Accounts["stale-pool@example.com"]; a.Health.Status != domain.HealthReady || len(a.PoolCooldowns) != 0 {
+		t.Fatalf("expected stale-pool auto-recovered, got health=%+v pcs=%+v", a.Health, a.PoolCooldowns)
+	}
+	if a := after.Accounts["stale-legacy@example.com"]; a.Health.Status != domain.HealthReady {
+		t.Fatalf("expected stale-legacy auto-recovered, got health=%+v", a.Health)
+	}
+	if a := after.Accounts["fresh-pool@example.com"]; a.Health.Status != domain.HealthCooldown || len(a.PoolCooldowns) != 1 {
+		t.Fatalf("expected fresh-pool cooldown preserved, got health=%+v pcs=%+v", a.Health, a.PoolCooldowns)
+	}
+	if a := after.Accounts["explicit-short@example.com"]; a.Health.Status != domain.HealthCooldown || len(a.PoolCooldowns) != 1 {
+		t.Fatalf("expected explicit <=6h cooldown preserved, got health=%+v pcs=%+v", a.Health, a.PoolCooldowns)
+	}
+}

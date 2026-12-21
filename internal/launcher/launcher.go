@@ -102,7 +102,10 @@ func Run(
 
 	paths := st.Paths()
 	runID := newRunID()
-	_ = os.Remove(hook.LatestSignalPath(paths))
+	if latestSig, ok, _ := hook.ReadLatestSwitchSignal(paths); ok &&
+		(strings.TrimSpace(latestSig.RunID) == "" || latestSig.RunID == runID) {
+		_ = os.Remove(hook.LatestSignalPath(paths))
+	}
 	defer func() {
 		_ = hook.ClearRunSwitchSignal(paths, runID)
 	}()
@@ -229,8 +232,16 @@ func Run(
 
 		renderedStatus, _ := hook.RefreshAndRenderStatusLine(ctx, st, sel, now)
 
+		canRelaunch := (headless && opts.MaxSwitches > 0) || (!headless && opts.AutoRelaunch && opts.MaxSwitches > 0)
+		autoRelaunchEnv := "MULTI_ANTI_AUTO_RELAUNCH=0"
+		if canRelaunch {
+			autoRelaunchEnv = "MULTI_ANTI_AUTO_RELAUNCH=1"
+		}
 		cmd := exec.CommandContext(ctx, binary, args...)
-		cmd.Env = mergeEnv(mergeEnv(prepared.Env, []string{"MULTI_ANTI_RUN_ID=" + runID}), opts.ExtraEnv)
+		cmd.Env = mergeEnv(mergeEnv(prepared.Env, []string{
+			"MULTI_ANTI_RUN_ID=" + runID,
+			autoRelaunchEnv,
+		}), opts.ExtraEnv)
 
 		var stdoutBuf, stderrBuf *cappedTailBuffer
 		if headless {
@@ -274,7 +285,10 @@ func Run(
 			runErr     error
 		)
 		runStartedAt := nowFn().UTC()
-		if !headless && opts.AutoRelaunch && switchesUsed < opts.MaxSwitches {
+		if !headless && opts.AutoRelaunch && opts.MaxSwitches > 0 {
+			canRelaunchAt := func(t time.Time) bool {
+				return switchesUsed < opts.MaxSwitches || t.Sub(runStartedAt) >= interactiveExcludeResetDuration
+			}
 			liveSig, hasLiveSig, runErr = runInteractiveWithSignalWatch(
 				ctx,
 				cmd,
@@ -284,6 +298,8 @@ func Run(
 				activeModel,
 				opts.SignalPollInterval,
 				opts.SignalGraceDelay,
+				canRelaunchAt,
+				nowFn,
 				cmd.Stderr,
 			)
 		} else {
@@ -310,15 +326,20 @@ func Run(
 		}
 
 		if !headless {
-			if opts.AutoRelaunch && switchesUsed < opts.MaxSwitches && hasSignal && hook.IsEffectiveSwitchSignal(sig, prepared.Account.Key, activeModel) {
-				if sig.ToKey != prepared.Account.Key && nowFn().UTC().Sub(runStartedAt) >= interactiveExcludeResetDuration {
-					clear(excluded)
+			if opts.AutoRelaunch && hasSignal && hook.IsEffectiveSwitchSignal(sig, prepared.Account.Key, activeModel) {
+				if nowFn().UTC().Sub(runStartedAt) >= interactiveExcludeResetDuration {
+					if sig.ToKey != prepared.Account.Key {
+						clear(excluded)
+					}
+					switchesUsed = 0
 				}
-				nextAccount, nextModel, args, switchesUsed = recordStopHookSwitch(&result, excluded, prepared.Account.Key, activeModel, sig, args, opts.Isolate, false, switchesUsed)
-				relaunchFromStop = true
-				relaunchPool = sig.Pool
-				pendingStopIdx = len(result.Switches) - 1
-				continue
+				if switchesUsed < opts.MaxSwitches {
+					nextAccount, nextModel, args, switchesUsed = recordStopHookSwitch(&result, excluded, prepared.Account.Key, activeModel, sig, args, opts.Isolate, false, switchesUsed)
+					relaunchFromStop = true
+					relaunchPool = sig.Pool
+					pendingStopIdx = len(result.Switches) - 1
+					continue
+				}
 			}
 			return result, nil
 		}
@@ -335,13 +356,23 @@ func Run(
 			continue
 		}
 
-		captured := stderrBuf.String() + "\n" + stdoutBuf.String()
-		trigger, retryDur := selector.ClassifySwitchError(captured)
+		switchAt := nowFn().UTC()
+		stderrText := stderrBuf.String()
+		matchedText := stderrText
+		trigger, retryDur := selector.ClassifySwitchErrorAt(stderrText, switchAt)
+		if trigger == "" {
+			stdoutTail := stdoutBuf.String()
+			const headlessStdoutTailBytes = 4 * 1024
+			if len(stdoutTail) > headlessStdoutTailBytes {
+				stdoutTail = stdoutTail[len(stdoutTail)-headlessStdoutTailBytes:]
+			}
+			matchedText = stdoutTail
+			trigger, retryDur = selector.ClassifySwitchErrorAt(stdoutTail, switchAt)
+		}
 		if trigger == "" {
 			return result, nil
 		}
 
-		switchAt := nowFn().UTC()
 		reason := "headless quota exhausted"
 		switch trigger {
 		case domain.SwitchTriggerAuth:
@@ -351,7 +382,7 @@ func Run(
 			markHeadlessNeedsVerification(store.WithNoSync(ctx), st, prepared.Account.Key, switchAt)
 			reason = "headless verification required"
 		default:
-			markHeadlessCooldown(store.WithNoSync(ctx), st, prepared.Account.Key, opts.TargetPool, activeModel, retryDur, switchAt)
+			markHeadlessCooldown(store.WithNoSync(ctx), st, prepared.Account.Key, opts.TargetPool, activeModel, retryDur, isHeadlessCapacityError(matchedText, switchAt), switchAt)
 		}
 		if trigger == domain.SwitchTriggerQuota && len(effectiveModelChain) > 0 {
 			prevKey = prepared.Account.Key
@@ -397,6 +428,20 @@ func markHeadlessNeedsVerification(ctx context.Context, st store.Store, key doma
 	})
 }
 
+func isHeadlessCapacityError(text string, now time.Time) bool {
+	lines := strings.Split(text, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		if trig, _ := selector.ClassifySwitchErrorAt(line, now); trig == domain.SwitchTriggerQuota {
+			return selector.IsCapacityError(line)
+		}
+	}
+	return selector.IsCapacityError(text)
+}
+
 func markHeadlessCooldown(
 	ctx context.Context,
 	st store.Store,
@@ -404,6 +449,7 @@ func markHeadlessCooldown(
 	targetPool domain.QuotaPool,
 	model string,
 	retryDur *time.Duration,
+	isCap bool,
 	now time.Time,
 ) {
 	_, _ = st.Update(ctx, func(s *domain.StoreState) error {
@@ -411,23 +457,16 @@ func markHeadlessCooldown(
 		if !ok {
 			return nil
 		}
-		var resetAt *time.Time
 		pool := targetPool
 		if pool == "" {
 			pool = acc.ResolveTargetPool(s.Policy.TargetPool, model)
 		}
-		if retryDur != nil && *retryDur > 0 {
-			t := now.Add(*retryDur).UTC()
-			resetAt = &t
-		} else if acc.Quota != nil {
-			if _, poolReset, hasPool := acc.Quota.PoolRemainingAt(pool, now); hasPool && poolReset != nil && poolReset.After(now) {
-				t := poolReset.UTC()
-				resetAt = &t
-			}
-		}
+		resetAt := selector.ResolveQuotaCooldownDeadline(acc, pool, s.Policy.MinRemainingThreshold, retryDur, isCap, now)
 		selector.MarkAccountPoolCooldown(&acc, pool, resetAt, "quota exhausted (headless)", s.Policy.CooldownDefault, now)
-		_, poolUntil := acc.EffectiveHealthForPool(pool, now)
-		selector.MarkPoolExhausted(&acc, pool, poolUntil)
+		if !isCap {
+			_, poolUntil := acc.EffectiveHealthForPool(pool, now)
+			selector.MarkPoolExhausted(&acc, pool, poolUntil)
+		}
 		s.Accounts[key] = acc
 		return nil
 	})
@@ -463,6 +502,8 @@ func runInteractiveWithSignalWatch(
 	fromModel string,
 	pollInterval time.Duration,
 	graceDelay time.Duration,
+	canRelaunchAt func(time.Time) bool,
+	nowFn func() time.Time,
 	stderr io.Writer,
 ) (domain.HookSwitchSignal, bool, error) {
 	if pollInterval <= 0 {
@@ -470,6 +511,9 @@ func runInteractiveWithSignalWatch(
 	}
 	if graceDelay <= 0 {
 		graceDelay = defaultSignalGraceDelay
+	}
+	if nowFn == nil {
+		nowFn = time.Now
 	}
 	if err := cmd.Start(); err != nil {
 		return domain.HookSwitchSignal{}, false, err
@@ -490,6 +534,9 @@ func runInteractiveWithSignalWatch(
 			terminateInteractiveChild(cmd, waitCh)
 			return domain.HookSwitchSignal{}, false, ctx.Err()
 		case <-ticker.C:
+			if canRelaunchAt != nil && !canRelaunchAt(nowFn().UTC()) {
+				continue
+			}
 			s, ok, _ := hook.ReadRunSwitchSignal(paths, runID)
 			if !ok || !hook.IsEffectiveSwitchSignal(s, fromKey, fromModel) {
 				continue
@@ -579,6 +626,7 @@ func resolveConsumedSwitchSignal(
 ) (domain.HookSwitchSignal, bool) {
 	sig := liveSig
 	hasSignal := hasLiveSig
+	consumedLatest := false
 	if hasSignal {
 		if runSig, ok, _ := hook.ReadRunSwitchSignal(paths, runID); ok && hook.IsEffectiveSwitchSignal(runSig, launchedKey, launchedModel) {
 			sig = runSig
@@ -588,10 +636,12 @@ func resolveConsumedSwitchSignal(
 			sig = runSig
 			hasSignal = true
 		} else if latestSig, ok, _ := hook.ReadLatestSwitchSignal(paths); ok &&
+			(strings.TrimSpace(latestSig.RunID) == "" || latestSig.RunID == runID) &&
 			(latestSig.FromKey == "" || latestSig.FromKey == launchedKey) {
 			if hook.IsEffectiveSwitchSignal(latestSig, launchedKey, launchedModel) {
 				sig = latestSig
 				hasSignal = true
+				consumedLatest = true
 			} else if latestSig.ToKey == "" {
 				_ = os.Remove(hook.LatestSignalPath(paths))
 			}
@@ -599,7 +649,12 @@ func resolveConsumedSwitchSignal(
 	}
 	_ = hook.ClearRunSwitchSignal(paths, runID)
 	if hasSignal {
-		_ = os.Remove(hook.LatestSignalPath(paths))
+		if consumedLatest {
+			_ = os.Remove(hook.LatestSignalPath(paths))
+		} else if curLatest, ok, _ := hook.ReadLatestSwitchSignal(paths); ok &&
+			(strings.TrimSpace(curLatest.RunID) == "" || curLatest.RunID == runID) {
+			_ = os.Remove(hook.LatestSignalPath(paths))
+		}
 		if cid := strings.TrimSpace(sig.ConversationID); cid != "" {
 			_ = os.Remove(hook.SignalPath(paths, cid))
 		}
@@ -639,7 +694,7 @@ func recordStopHookSwitch(
 		if headless {
 			args = withConversationArg(args, sig.ConversationID)
 		} else {
-			args = withInteractiveResumeArgs(args, sig.ConversationID)
+			args = withInteractiveResumeArgs(args, sig.ConversationID, sig.RootConfirmed)
 		}
 	}
 	return sig.ToKey, sig.ToModel, args, switchesUsed + 1
@@ -712,7 +767,7 @@ func parseResumeFlag(args []string, i int) parsedResumeFlag {
 	return parsedResumeFlag{nextIndex: i}
 }
 
-func withInteractiveResumeArgs(args []string, cid string) []string {
+func withInteractiveResumeArgs(args []string, cid string, rootConfirmed bool) []string {
 	splitIdx := slices.Index(args, "--")
 	pre := args
 	var post []string
@@ -722,14 +777,11 @@ func withInteractiveResumeArgs(args []string, cid string) []string {
 	}
 
 	var existingCID string
-	hadContinue := false
 	filtered := make([]string, 0, len(pre))
 
 	for i := 0; i < len(pre); i++ {
 		if rf := parseResumeFlag(pre, i); rf.matched {
-			if rf.isContinue {
-				hadContinue = true
-			} else if existingCID == "" && rf.convID != "" {
+			if !rf.isContinue && existingCID == "" && rf.convID != "" {
 				existingCID = rf.convID
 			}
 			i = rf.nextIndex
@@ -747,18 +799,16 @@ func withInteractiveResumeArgs(args []string, cid string) []string {
 		}
 	}
 
-	targetCID := strings.TrimSpace(cid)
-	if targetCID == "" {
+	cleanCID := strings.TrimSpace(cid)
+	targetCID := cleanCID
+	if existingCID != "" && (cleanCID == "" || !rootConfirmed) {
 		targetCID = existingCID
 	}
 	var resume []string
-	switch {
-	case targetCID != "":
+	if targetCID != "" {
 		resume = []string{"--conversation", targetCID, "-i", "continue"}
-	case hadContinue:
+	} else {
 		resume = []string{"--continue", "-i", "continue"}
-	default:
-		return slices.Clone(args)
 	}
 
 	out := make([]string, 0, len(resume)+len(filtered)+len(post))
